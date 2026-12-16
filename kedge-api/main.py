@@ -61,6 +61,10 @@ class FetchPRRequest(BaseModel):
     pr_url: str
 
 
+class ParseIncidentRequest(BaseModel):
+    raw_log: str
+
+
 def extract_signals(diff_text: str) -> List[str]:
     signals = []
     seen = set()
@@ -133,6 +137,34 @@ def log_incident(payload: IncidentRequest):
     client.retain(bank_id=HINDSIGHT_BANK_ID, content=memory_text)
     latency_ms = int((time.perf_counter() - t0) * 1000)
     return {"status": "retained", "latency_ms": latency_ms}
+
+
+@app.post("/api/parse-incident")
+def parse_incident_log(payload: ParseIncidentRequest):
+    groq = get_groq()
+    system_prompt = (
+        "Extract a structured production incident from the raw error log or stack trace. "
+        "Return ONLY valid JSON with keys: "
+        '{"title": "short incident title", "error_log": "concise key error line", '
+        '"diff_summary": "likely code/config change that caused it", '
+        '"fix": "actionable pre-flight fix or checklist item"}'
+    )
+    completion = groq.chat.completions.create(
+        model=GROQ_MODEL,
+        temperature=0.1,
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": payload.raw_log[:4000]},
+        ],
+    )
+    parsed = json.loads(completion.choices[0].message.content or "{}")
+    return {
+        "title": parsed.get("title", "Production Incident"),
+        "error_log": parsed.get("error_log", payload.raw_log[:200]),
+        "diff_summary": parsed.get("diff_summary", ""),
+        "fix": parsed.get("fix", "Verify config and staging smoke test before deploy"),
+    }
 
 
 @app.post("/api/fetch-pr")

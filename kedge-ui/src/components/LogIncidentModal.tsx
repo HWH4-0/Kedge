@@ -1,15 +1,25 @@
 "use client";
 
 import { useState } from "react";
+import { parseRawIncident } from "@/lib/api";
 import { IncidentInput } from "@/lib/types";
 
 interface LogIncidentModalProps {
   open: boolean;
+  useMock: boolean;
   onClose: () => void;
   onSubmit: (incident: IncidentInput) => Promise<void>;
 }
 
-export function LogIncidentModal({ open, onClose, onSubmit }: LogIncidentModalProps) {
+export function LogIncidentModal({
+  open,
+  useMock,
+  onClose,
+  onSubmit,
+}: LogIncidentModalProps) {
+  const [rawLog, setRawLog] = useState("");
+  const [extracting, setExtracting] = useState(false);
+
   const [title, setTitle] = useState("Redis OOM Crash on Bulk Export");
   const [errorLog, setErrorLog] = useState(
     "redis.exceptions.OutOfMemoryError: command not allowed when used memory > 'maxmemory'"
@@ -23,6 +33,20 @@ export function LogIncidentModal({ open, onClose, onSubmit }: LogIncidentModalPr
   const [saving, setSaving] = useState(false);
 
   if (!open) return null;
+
+  async function handleAutoExtract() {
+    if (!rawLog.trim()) return;
+    setExtracting(true);
+    try {
+      const parsed = await parseRawIncident(rawLog, useMock);
+      setTitle(parsed.title);
+      setErrorLog(parsed.error_log);
+      setDiffSummary(parsed.diff_summary);
+      setFix(parsed.fix);
+    } finally {
+      setExtracting(false);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -43,14 +67,14 @@ export function LogIncidentModal({ open, onClose, onSubmit }: LogIncidentModalPr
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 backdrop-blur-[1px] p-4">
-      <div className="w-full max-w-lg rounded-xl border border-zinc-200 bg-white shadow-xl overflow-hidden">
-        <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-4">
+      <div className="w-full max-w-lg rounded-xl border border-zinc-200 bg-white shadow-xl overflow-hidden max-h-[90vh] flex flex-col">
+        <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-4 shrink-0">
           <div>
             <h3 className="text-sm font-semibold text-zinc-900">
               Log Production Incident
             </h3>
             <p className="text-xs text-zinc-500">
-              Retains this failure pattern in Hindsight for future pre-flight checks.
+              Paste a raw stack trace to auto-extract, or fill fields directly.
             </p>
           </div>
           <button
@@ -62,7 +86,31 @@ export function LogIncidentModal({ open, onClose, onSubmit }: LogIncidentModalPr
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-5 space-y-4">
+        <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto">
+          {/* Smart Stack-Trace Auto-Parser */}
+          <div className="rounded-lg border border-orange-200 bg-orange-50/50 p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-orange-800">
+                Smart Stack-Trace Auto-Parser (Groq)
+              </span>
+              <button
+                type="button"
+                onClick={handleAutoExtract}
+                disabled={extracting || !rawLog.trim()}
+                className="rounded-md bg-orange-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-orange-500 disabled:opacity-50 transition"
+              >
+                {extracting ? "Extracting..." : "Auto-Extract Fields"}
+              </button>
+            </div>
+            <textarea
+              rows={2}
+              value={rawLog}
+              onChange={(e) => setRawLog(e.target.value)}
+              placeholder="Paste any raw Sentry trace, Render log, or Slack error..."
+              className="w-full rounded-md border border-orange-200/80 bg-white px-2.5 py-1.5 font-mono text-[11px] text-zinc-800 placeholder:text-zinc-400 focus:border-orange-500 focus:outline-none"
+            />
+          </div>
+
           <div>
             <label className="block text-xs font-medium text-zinc-700 mb-1">
               Incident Title
@@ -71,7 +119,7 @@ export function LogIncidentModal({ open, onClose, onSubmit }: LogIncidentModalPr
               type="text"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-zinc-900 focus:outline-none"
+              className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-orange-500 focus:outline-none"
               required
             />
           </div>
@@ -84,7 +132,7 @@ export function LogIncidentModal({ open, onClose, onSubmit }: LogIncidentModalPr
               rows={2}
               value={errorLog}
               onChange={(e) => setErrorLog(e.target.value)}
-              className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs font-mono text-zinc-800 focus:border-zinc-900 focus:outline-none"
+              className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs font-mono text-zinc-800 focus:border-orange-500 focus:outline-none"
               required
             />
           </div>
@@ -97,7 +145,7 @@ export function LogIncidentModal({ open, onClose, onSubmit }: LogIncidentModalPr
               type="text"
               value={diffSummary}
               onChange={(e) => setDiffSummary(e.target.value)}
-              className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-zinc-900 focus:outline-none"
+              className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-orange-500 focus:outline-none"
             />
           </div>
 
@@ -109,7 +157,7 @@ export function LogIncidentModal({ open, onClose, onSubmit }: LogIncidentModalPr
               type="text"
               value={fix}
               onChange={(e) => setFix(e.target.value)}
-              className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-zinc-900 focus:outline-none"
+              className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-orange-500 focus:outline-none"
             />
           </div>
 

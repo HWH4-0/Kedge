@@ -303,3 +303,28 @@ export async function fetchMemories(useMock: boolean): Promise<MemoriesResponse>
   }
   return res.json();
 }
+
+export async function parseRawIncident(
+  rawLog: string,
+  useMock: boolean
+): Promise<IncidentInput> {
+  if (useMock) {
+    await new Promise((r) => setTimeout(r, 250));
+    const firstLine = rawLog.trim().split("\n")[0]?.slice(0, 80) || "Production Error";
+    return {
+      title: "Auto-Extracted Production Incident",
+      error_log: firstLine,
+      diff_summary: "Detected config or runtime change from stack trace",
+      fix: "Add startup validation and verify environment config in staging",
+    };
+  }
+  const res = await fetch(`${API_BASE}/api/parse-incident`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ raw_log: rawLog }),
+  });
+  if (!res.ok) {
+    throw new Error(`Auto-extract failed (${res.status})`);
+  }
+  return res.json();
+}

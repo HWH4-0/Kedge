@@ -204,6 +204,19 @@ export default function KedgeDashboard() {
   const activeVerdict = viewMode === "memory" ? withMemory : withoutMemory;
   const diffLines = diffText.split("\n");
 
+  // Compute top recurring fault-line hotspots from live Hindsight memories
+  const hotspotCounts: Record<string, number> = {};
+  for (const mem of liveMemories) {
+    for (const ent of mem.entities) {
+      if (ent && !ent.startsWith("inc-")) {
+        hotspotCounts[ent] = (hotspotCounts[ent] || 0) + 1;
+      }
+    }
+  }
+  const topHotspots = Object.entries(hotspotCounts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5);
+
   return (
     <div className="min-h-screen flex flex-col bg-[#FAFAFA] text-[#111827]">
       {/* Minimal Top Bar */}
@@ -286,6 +299,34 @@ export default function KedgeDashboard() {
 
       {/* Centered Single-Column Workspace */}
       <main className="mx-auto w-full max-w-4xl flex-1 px-4 sm:px-6 py-8 flex flex-col gap-6">
+        {/* Repo Scar Map Strip (Live from Hindsight) */}
+        <div className="rounded-xl border border-zinc-200 bg-white px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 mr-1">
+              Codebase Scar Map
+            </span>
+            {topHotspots.length > 0 ? (
+              topHotspots.map(([entity, count]) => (
+                <span
+                  key={entity}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-[11px] font-mono text-zinc-700"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-orange-500" />
+                  {entity}
+                  <span className="text-zinc-400">×{count}</span>
+                </span>
+              ))
+            ) : (
+              <span className="text-xs text-zinc-400">
+                Loading Hindsight fault hotspots...
+              </span>
+            )}
+          </div>
+          <span className="text-[11px] font-mono text-zinc-500">
+            {seededCount} memories active
+          </span>
+        </div>
+
         {/* Preset Tabs + Primary Action */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 pb-0">
           <div className="flex items-center gap-6">
@@ -453,6 +494,24 @@ export default function KedgeDashboard() {
             </div>
           ) : (
             <div className="space-y-4">
+              {withoutMemory && withMemory && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2 text-xs">
+                  <span className="text-zinc-600">
+                    Stateless LLM:{" "}
+                    <span className="font-mono font-medium text-zinc-800">
+                      {withoutMemory.risk_level} ({withoutMemory.risk_score}/100)
+                    </span>
+                  </span>
+                  <span className="font-medium text-orange-700">
+                    Kedge + Hindsight:{" "}
+                    <span className="font-mono font-semibold">
+                      {withMemory.risk_level} ({withMemory.risk_score}/100)
+                    </span>{" "}
+                    · {withMemory.inspector.memories_matched} memories recalled
+                  </span>
+                </div>
+              )}
+
               <div className="space-y-1.5">
                 <h2 className="text-base font-semibold tracking-tight text-zinc-900">
                   {activeVerdict.headline}
@@ -638,6 +697,7 @@ export default function KedgeDashboard() {
 
       <LogIncidentModal
         open={modalOpen}
+        useMock={useMock}
         onClose={() => setModalOpen(false)}
         onSubmit={handleLogIncident}
       />
