@@ -7,9 +7,9 @@
 
 ## Live Demo & Screenshots
 
-[![Kedge Demo Preview](docs/demo-preview.gif)](https://github.com/HWH4-0/Kedge/blob/main/docs/kedge_demo.mp4?raw=true)
+![Kedge Live Walkthrough](docs/demo-preview.gif)
 
-> ▶ **[Watch / Download Full Narrated Demo Video (1080p MP4 with Audio)](https://github.com/HWH4-0/Kedge/blob/main/docs/kedge_demo.mp4?raw=true)**
+*(Full 1080p narrated walkthrough with voiceover: [`docs/kedge_demo.mp4`](docs/kedge_demo.mp4))*
 
 | Landing Page & 3D Memory Graph | Pre-Flight Verdict & Scar Map | Live Hindsight Memory Trace |
 | :---: | :---: | :---: |
