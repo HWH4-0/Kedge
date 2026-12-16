@@ -39,6 +39,46 @@ SEED_INCIDENTS = [
         "diff_summary": "Hardcoded production origin in FastAPI CORSMiddleware allow_origins",
         "fix": "Include allow_origin_regex for preview URLs or configure CORS_ORIGINS env var",
     },
+    {
+        "id": "inc-06",
+        "date": "18 days ago",
+        "title": "PostgreSQL Table Lock During Zero-Downtime Migration",
+        "error_log": "psycopg2.errors.LockNotAvailable: canceling statement due to lock timeout on ALTER TABLE users ADD COLUMN",
+        "diff_summary": "Added non-nullable column with default / index creation without CONCURRENTLY in migrations/*.sql",
+        "fix": "Use CREATE INDEX CONCURRENTLY and add nullable columns first before backfilling in batches",
+    },
+    {
+        "id": "inc-07",
+        "date": "25 days ago",
+        "title": "Worker Thread Exhaustion From Unbounded HTTP Timeout",
+        "error_log": "gunicorn.errors.WorkerTimeout: WORKER TIMEOUT (pid:42) waiting on requests.post() without timeout=",
+        "diff_summary": "Called requests.get/post or httpx without explicit timeout parameter in external API client",
+        "fix": "Always pass explicit connect/read timeout (e.g. timeout=10.0) on all outbound HTTP calls",
+    },
+    {
+        "id": "inc-08",
+        "date": "29 days ago",
+        "title": "Redis OOM Crash From Unbounded Cache Keys",
+        "error_log": "redis.exceptions.OutOfMemoryError: command not allowed when used memory > 'maxmemory'",
+        "diff_summary": "Added cache.set() loop in worker without TTL expiration",
+        "fix": "Set explicit ex=3600 TTL on all Redis keys and bound batch sizes",
+    },
+    {
+        "id": "inc-09",
+        "date": "36 days ago",
+        "title": "Auth Middleware Bypass on Case-Sensitive Route Match",
+        "error_log": "401 Unauthorized skipped on /Admin/users due to prefix check in auth middleware",
+        "diff_summary": "Modified JWT / Bearer auth middleware path exclusion list",
+        "fix": "Normalize request path lowercase before auth bypass checks and add negative integration tests",
+    },
+    {
+        "id": "inc-10",
+        "date": "50 days ago",
+        "title": "DB Connection Pool Exhaustion Under Async Load",
+        "error_log": "sqlalchemy.exc.TimeoutError: QueuePool limit of size 5 overflow 10 reached",
+        "diff_summary": "Created new DB engine/session inside request handler instead of shared pool",
+        "fix": "Reuse singleton connection pool and ensure sessions close in finally/context manager",
+    },
 ]
 
 
