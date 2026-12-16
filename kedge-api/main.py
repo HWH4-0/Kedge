@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import re
@@ -70,21 +71,53 @@ def extract_signals(diff_text: str) -> List[str]:
     seen = set()
 
     def add(item: str):
-        if item and item not in seen:
-            seen.add(item)
-            signals.append(item)
+        clean = item.strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            signals.append(clean)
 
-    for f in re.findall(r"[\w./-]+\.(?:py|ts|tsx|js|json|tf|yaml|yml|env)", diff_text):
+    # 1. File paths & extensions touched in the diff
+    for f in re.findall(r"[\w./-]+\.(?:py|ts|tsx|js|jsx|json|tf|yaml|yml|env|sql|dockerfile)", diff_text, re.I):
         add(f.split("/")[-1])
 
+    # 2. AST parsing on added/context Python lines to capture functions, classes, imports & calls
+    py_lines = []
+    for line in diff_text.splitlines():
+        if line.startswith(("+++", "---", "@@", "diff ", "index ")):
+            continue
+        if line.startswith(("+", " ")):
+            py_lines.append(line[1:])
+    if py_lines:
+        try:
+            tree = ast.parse("\n".join(py_lines))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    add(node.name)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    add(node.module.split(".")[0])
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        add(alias.name.split(".")[0])
+        except SyntaxError:
+            pass
+
+    # 3. Uppercase env vars / constants
     for env_var in re.findall(r"\b[A-Z][A-Z0-9_]{3,}\b", diff_text):
         add(env_var)
 
-    for kw in ["webhook", "render", "zoho", "spf", "TXT", "vercel", "edge", "CORS", "groq", "429", "redis"]:
-        if kw.lower() in diff_text.lower():
-            add(kw)
+    # 4. General production-risk & infra patterns (SQL, HTTP timeouts, auth, Docker, DNS, serverless)
+    pattern_map = {
+        "sql_migration": r"\b(ALTER\s+TABLE|DROP\s+COLUMN|CREATE\s+INDEX|MIGRATE)\b",
+        "missing_timeout": r"\b(requests\.(get|post|put)|httpx\.|fetch\(|timeout)\b",
+        "auth_middleware": r"\b(jwt|oauth|bearer|hmac|signature|middleware|cors|allow_origins)\b",
+        "db_pool": r"\b(pool_size|max_connections|sessionmaker|redis|maxmemory)\b",
+        "infra_config": r"\b(webhook|render|zoho|spf|TXT|vercel|edge|runtime|dockerfile)\b",
+    }
+    for label, pattern in pattern_map.items():
+        if re.search(pattern, diff_text, re.I):
+            add(label)
 
-    return signals[:6]
+    return signals[:10]
 
 
 @app.get("/health")
