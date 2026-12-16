@@ -1,0 +1,305 @@
+import {
+  AnalyzeResponse,
+  IncidentInput,
+  IncidentResponse,
+  MemoriesResponse,
+  SeedResponse,
+} from "./types";
+import { SEEDED_INCIDENTS_SUMMARY } from "./presets";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+// In-memory store for custom incidents logged during offline/mock mode
+const customMockIncidents: IncidentInput[] = [];
+
+function extractSignals(diff: string): string[] {
+  const signals = new Set<string>();
+
+  const fileMatches = diff.match(/[\w./-]+\.(py|ts|tsx|js|json|tf|yaml|yml|env)/g);
+  if (fileMatches) {
+    fileMatches.slice(0, 4).forEach((f) => signals.add(f.split("/").pop() || f));
+  }
+
+  const envMatches = diff.match(/\b[A-Z][A-Z0-9_]{3,}\b/g);
+  if (envMatches) {
+    envMatches.slice(0, 4).forEach((e) => signals.add(e));
+  }
+
+  const keywords = ["webhook", "render", "zoho", "spf", "TXT", "vercel", "edge", "CORS", "groq", "429"];
+  for (const kw of keywords) {
+    if (diff.toLowerCase().includes(kw.toLowerCase())) {
+      signals.add(kw);
+    }
+  }
+
+  return Array.from(signals).slice(0, 6);
+}
+
+function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
+  const lower = diffText.toLowerCase();
+  const signals = extractSignals(diffText);
+
+  if (!useMemory) {
+    return {
+      risk_level: "LOW",
+      risk_score: 18,
+      headline: "No obvious syntax or lint issues detected",
+      explanation:
+        "The diff looks syntactically valid. Ensure you have unit tests covering the updated branch and verify error handling in staging.",
+      checklist: [
+        "Run unit tests and linter before merging",
+        "Confirm environment variables are documented in README",
+      ],
+      cited_incidents: [],
+      inspector: {
+        signals_extracted: signals,
+        recall_latency_ms: 0,
+        memories_matched: 0,
+        raw_memories: [],
+      },
+    };
+  }
+
+  // Check custom incidents logged live during demo first
+  for (let i = customMockIncidents.length - 1; i >= 0; i--) {
+    const inc = customMockIncidents[i];
+    const terms = `${inc.title} ${inc.diff_summary} ${inc.error_log}`
+      .toLowerCase()
+      .split(/\W+/)
+      .filter((w) => w.length > 3);
+    const hit = terms.find((t) => lower.includes(t));
+    if (hit) {
+      return {
+        risk_level: "CRITICAL",
+        risk_score: 94,
+        headline: `Matches newly logged incident: ${inc.title}`,
+        explanation: `Hindsight recalled an incident you just ingested matching "${hit}". ${inc.error_log}`,
+        checklist: [
+          inc.fix || "Apply verified fix from recent incident",
+          "Re-run pre-flight check after updating config",
+        ],
+        cited_incidents: [
+          {
+            id: `inc-live-${i + 1}`,
+            date: "Just now",
+            title: inc.title,
+            match_reason: `Matched live memory signal: ${hit}`,
+          },
+        ],
+        inspector: {
+          signals_extracted: signals,
+          recall_latency_ms: 98,
+          memories_matched: 1,
+          raw_memories: [
+            `[LIVE RETAIN] ${inc.title} | Error: ${inc.error_log} | Fix: ${inc.fix}`,
+          ],
+        },
+      };
+    }
+  }
+
+  if (lower.includes("webhook_secret") || lower.includes("auth.py")) {
+    return {
+      risk_level: "CRITICAL",
+      risk_score: 93,
+      headline: "Touches webhook handler without verifying WEBHOOK_SECRET in Render",
+      explanation:
+        "14 days ago, introducing os.environ['WEBHOOK_SECRET'] in backend/auth.py caused a 40-minute 502 outage in Render because the secret was not synced in the Render environment group.",
+      blast_radius: ["Render Workers", "Stripe Webhook", "Auth Service"],
+      pattern_insight:
+        "Recurring pattern across 2 past incidents: environment secret changes in auth.py fail in Render when deployment env groups are not synced prior to merge.",
+      checklist: [
+        "Confirm WEBHOOK_SECRET is set in Render Dashboard -> Environment",
+        "Use os.environ.get('WEBHOOK_SECRET') with graceful startup check",
+        "Smoke-test POST /webhook against staging before promoting",
+      ],
+      cited_incidents: [
+        {
+          id: "inc-01",
+          date: "14 days ago",
+          title: "Render 502 Outage on /webhook",
+          match_reason: "auth.py + WEBHOOK_SECRET + Render",
+        },
+      ],
+      inspector: {
+        signals_extracted: signals.length ? signals : ["auth.py", "WEBHOOK_SECRET", "Render"],
+        recall_latency_ms: 134,
+        memories_matched: 2,
+        raw_memories: [
+          "[inc-01 · 14d ago] KeyError: 'WEBHOOK_SECRET' crashed gunicorn workers on Render deploy. Fix: sync Render env group & guard os.environ.",
+          "[inc-05 · 42d ago] auth.py deployment checklist requires staging webhook replay before prod.",
+        ],
+      },
+    };
+  }
+
+  if (lower.includes("spf1") || lower.includes("zoho") || lower.includes("dns.tf")) {
+    return {
+      risk_level: "HIGH",
+      risk_score: 86,
+      headline: "Overwrites root TXT record — will drop Zoho Mail SPF authorization",
+      explanation:
+        "21 days ago, replacing the root TXT record instead of appending include:zoho.com broke outbound Zoho Mail delivery for 3 hours.",
+      checklist: [
+        "Merge into a single SPF record: v=spf1 include:zoho.com include:mailgun.org ~all",
+        "Verify with dig TXT after apply",
+      ],
+      cited_incidents: [
+        {
+          id: "inc-02",
+          date: "21 days ago",
+          title: "Zoho Mail Delivery Drop (SPF TXT Collision)",
+          match_reason: "dns.tf + TXT + v=spf1",
+        },
+      ],
+      inspector: {
+        signals_extracted: signals.length ? signals : ["dns.tf", "TXT", "zoho.com"],
+        recall_latency_ms: 118,
+        memories_matched: 1,
+        raw_memories: [
+          "[inc-02 · 21d ago] Replacing root TXT record removed include:zoho.com. RFC 7208 allows only one SPF TXT record per domain.",
+        ],
+      },
+    };
+  }
+
+  if (lower.includes("edge") || lower.includes("vercel.json") || lower.includes("export")) {
+    return {
+      risk_level: "HIGH",
+      risk_score: 84,
+      headline: "Moving /api/export to Vercel Edge previously caused 504 timeouts",
+      explanation:
+        "9 days ago, switching /api/export to Edge runtime failed on Node stream dependencies and timed out on >10MB payloads.",
+      checklist: [
+        "Keep /api/export on Node.js runtime with maxDuration: 60",
+        "Verify no fs/Buffer Node APIs are imported in edge bundle",
+      ],
+      cited_incidents: [
+        {
+          id: "inc-03",
+          date: "9 days ago",
+          title: "Vercel Edge Runtime 25s Timeout & Node Crypto Crash",
+          match_reason: "vercel.json + edge + api/export",
+        },
+      ],
+      inspector: {
+        signals_extracted: signals.length ? signals : ["vercel.json", "edge", "api/export"],
+        recall_latency_ms: 122,
+        memories_matched: 1,
+        raw_memories: [
+          "[inc-03 · 9d ago] Edge runtime lacks full Node stream support and enforces 25s initial response limit.",
+        ],
+      },
+    };
+  }
+
+  return {
+    risk_level: "LOW",
+    risk_score: 22,
+    headline: "No matching past incidents found in Hindsight",
+    explanation:
+      "Kedge queried Hindsight with extracted signals from your diff and found no high-risk historical outages tied to these files or configs.",
+    checklist: ["Proceed with normal PR review and staging smoke test"],
+    cited_incidents: [],
+    inspector: {
+      signals_extracted: signals,
+      recall_latency_ms: 95,
+      memories_matched: 0,
+      raw_memories: [],
+    },
+  };
+}
+
+export async function analyzeDiff(
+  diffText: string,
+  useMemory: boolean,
+  useMock: boolean
+): Promise<AnalyzeResponse> {
+  if (useMock) {
+    await new Promise((r) => setTimeout(r, useMemory ? 380 : 260));
+    return runMockAnalyze(diffText, useMemory);
+  }
+
+  const res = await fetch(`${API_BASE}/api/analyze`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ diff_text: diffText, use_memory: useMemory }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Analyze failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function seedIncidents(useMock: boolean): Promise<SeedResponse> {
+  if (useMock) {
+    await new Promise((r) => setTimeout(r, 350));
+    return { seeded: 5 };
+  }
+
+  const res = await fetch(`${API_BASE}/api/seed`, { method: "POST" });
+  if (!res.ok) {
+    throw new Error(`Seed failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function logIncident(
+  incident: IncidentInput,
+  useMock: boolean
+): Promise<IncidentResponse> {
+  if (useMock) {
+    await new Promise((r) => setTimeout(r, 300));
+    customMockIncidents.push(incident);
+    return { status: "retained", latency_ms: 108 };
+  }
+
+  const res = await fetch(`${API_BASE}/api/incidents`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(incident),
+  });
+  if (!res.ok) {
+    throw new Error(`Log incident failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchGitHubPR(
+  prUrl: string,
+  useMock: boolean
+): Promise<{ diff_text: string; title: string }> {
+  if (useMock) {
+    throw new Error("Switch to Live API mode to fetch live GitHub PR diffs");
+  }
+  const res = await fetch(`${API_BASE}/api/fetch-pr`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pr_url: prUrl }),
+  });
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.detail || `Failed to fetch PR (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchMemories(useMock: boolean): Promise<MemoriesResponse> {
+  if (useMock) {
+    return {
+      total: SEEDED_INCIDENTS_SUMMARY.length + customMockIncidents.length,
+      memories: SEEDED_INCIDENTS_SUMMARY.map((inc) => ({
+        id: inc.id,
+        text: `${inc.title} — ${inc.summary}`,
+        date: inc.date,
+        entities: inc.tags,
+      })),
+    };
+  }
+  const res = await fetch(`${API_BASE}/api/memories`);
+  if (!res.ok) {
+    throw new Error(`Failed to load memories (${res.status})`);
+  }
+  return res.json();
+}
