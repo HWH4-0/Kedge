@@ -5,6 +5,18 @@
 
 ---
 
+## Live Demo & Screenshots
+
+[![Kedge Demo Preview](docs/demo-preview.gif)](https://github.com/HWH4-0/Kedge/blob/main/docs/kedge_demo.mp4?raw=true)
+
+> ▶ **[Watch / Download Full Narrated Demo Video (1080p MP4 with Audio)](https://github.com/HWH4-0/Kedge/blob/main/docs/kedge_demo.mp4?raw=true)**
+
+| Landing Page & 3D Memory Graph | Pre-Flight Verdict & Scar Map | Live Hindsight Memory Trace |
+| :---: | :---: | :---: |
+| ![Landing Page](docs/landing.png) | ![Pre-Flight Verdict](docs/dashboard-verdict.png) | ![Memory Trace Drawer](docs/memory-trace.png) |
+
+---
+
 ## Why We Built Kedge (The Problem)
 
 Engineering teams rarely break production because of syntax errors. They break production by repeating **historical mistakes** that already happened weeks or months ago:
