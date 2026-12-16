@@ -2,6 +2,7 @@ import ast
 import json
 import os
 import re
+import subprocess
 import time
 from typing import List
 
@@ -172,6 +173,26 @@ def log_incident(payload: IncidentRequest):
     return {"status": "retained", "latency_ms": latency_ms}
 
 
+@app.get("/api/local-diff")
+def get_local_repo_diff():
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        out = subprocess.check_output(
+            ["git", "diff", "HEAD"], cwd=repo_root, stderr=subprocess.DEVNULL
+        ).decode("utf-8", errors="ignore").strip()
+        source = "working_tree"
+        if not out:
+            out = subprocess.check_output(
+                ["git", "show", "HEAD", "--format=", "--unified=3"],
+                cwd=repo_root,
+                stderr=subprocess.DEVNULL,
+            ).decode("utf-8", errors="ignore").strip()
+            source = "latest_commit"
+        return {"diff_text": out[:12000], "source": source}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Could not read local git diff: {exc}")
+
+
 @app.post("/api/parse-incident")
 def parse_incident_log(payload: ParseIncidentRequest):
     groq = get_groq()
@@ -246,11 +267,17 @@ def analyze_diff(payload: AnalyzeRequest):
             t1 = time.perf_counter()
             reflect_res = hindsight.reflect(
                 bank_id=HINDSIGHT_BANK_ID,
-                query=f"Synthesize recurring failure patterns and downstream blast radius for signals: {', '.join(signals)}",
+                query=(
+                    f"In at most 2 concise plain-text sentences (no markdown headers, no bullets, no asterisks), "
+                    f"summarize recurring failure patterns and blast radius for signals: {', '.join(signals)}"
+                ),
                 budget="low",
             )
             reflect_latency_ms = int((time.perf_counter() - t1) * 1000)
-            pattern_insight = getattr(reflect_res, "text", "") or ""
+            raw_reflect = getattr(reflect_res, "text", "") or ""
+            cleaned = re.sub(r"[#*`]+", "", raw_reflect)
+            cleaned = re.sub(r"\s+", " ", cleaned).strip()
+            pattern_insight = cleaned[:420]
         except Exception:
             pattern_insight = ""
 

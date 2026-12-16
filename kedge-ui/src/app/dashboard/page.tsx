@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
-import { analyzeDiff, fetchGitHubPR, fetchMemories, logIncident, seedIncidents } from "@/lib/api";
+import { analyzeDiff, fetchGitHubPR, fetchLocalDiff, fetchMemories, logIncident, seedIncidents } from "@/lib/api";
 import { PRESET_DIFFS } from "@/lib/presets";
 import {
   AnalyzeResponse,
@@ -36,6 +36,7 @@ export default function KedgeDashboard() {
   const [diffText, setDiffText] = useState(PRESET_DIFFS[0].diff);
   const [prUrl, setPrUrl] = useState("");
   const [fetchingPr, setFetchingPr] = useState(false);
+  const [scanningLocal, setScanningLocal] = useState(false);
   const [isEditingDiff, setIsEditingDiff] = useState(false);
   const [useMock, setUseMock] = useState(false);
 
@@ -117,6 +118,26 @@ export default function KedgeDashboard() {
       setErrorMsg(err instanceof Error ? err.message : "Failed to fetch GitHub PR");
     } finally {
       setFetchingPr(false);
+    }
+  }
+
+  async function handleScanLocal() {
+    setScanningLocal(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetchLocalDiff(useMock);
+      if (!res.diff_text) {
+        setErrorMsg("No local git changes found.");
+        return;
+      }
+      setDiffText(res.diff_text);
+      setIsEditingDiff(false);
+      setWithoutMemory(null);
+      setWithMemory(null);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to scan local repo");
+    } finally {
+      setScanningLocal(false);
     }
   }
 
@@ -376,6 +397,14 @@ export default function KedgeDashboard() {
             className="rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-xs font-medium text-zinc-700 hover:border-orange-200 hover:bg-orange-50/40 disabled:opacity-50 transition"
           >
             {fetchingPr ? "Fetching Diff..." : "Fetch GitHub PR"}
+          </button>
+          <button
+            type="button"
+            onClick={handleScanLocal}
+            disabled={scanningLocal}
+            className="rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-xs font-medium text-zinc-700 hover:border-orange-200 hover:bg-orange-50/40 disabled:opacity-50 transition"
+          >
+            {scanningLocal ? "Scanning..." : "Scan Local Repo"}
           </button>
         </form>
 

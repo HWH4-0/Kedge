@@ -328,3 +328,17 @@ export async function parseRawIncident(
   }
   return res.json();
 }
+
+export async function fetchLocalDiff(
+  useMock: boolean
+): Promise<{ diff_text: string; source: string }> {
+  if (useMock) {
+    throw new Error("Switch to Live API mode to scan local git diff");
+  }
+  const res = await fetch(`${API_BASE}/api/local-diff`);
+  if (!res.ok) {
+    const errBody = await res.json().catch(() => ({}));
+    throw new Error(errBody.detail || `Failed to read local diff (${res.status})`);
+  }
+  return res.json();
+}
