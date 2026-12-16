@@ -33,23 +33,20 @@ Kedge acts as a **pre-flight safety anchor** before code ships:
 ## Full System Architecture
 
 ```mermaid
-flowchart LR
-    Dev["Developer / Judge"] --> UI["Next.js Console (kedge-ui)"]
-    Dev --> Band["Band AI Desktop (band_preflight.py)"]
-    GH["Public GitHub PR (.diff)"] -->|POST /api/fetch-pr| API
+flowchart TD
+    Dev["Developer / Judge"] --> UI["Next.js Console - kedge-ui"]
+    Dev --> Band["Band AI Desktop - band_preflight.py"]
+    GH["Public GitHub PR Diff"] -->|"POST /api/fetch-pr"| API["FastAPI Backend - kedge-api"]
+    UI -->|"REST JSON"| API
+    Band -->|"git diff HEAD"| API
 
-    UI -->|REST JSON| API["FastAPI Backend (kedge-api)"]
-    Band -->|git diff HEAD| API
+    API --> Sig["AST + Pattern Signal Extractor"]
+    Sig -->|"recall and reflect"| HS["Hindsight Cloud - prod-core"]
+    UI -->|"Log Incident / Feedback"| API
+    API -->|"retain and list_memories"| HS
 
-    API -->|"1. Extract Signals (files, env vars, infra)"| Sig["Signal Extractor"]
-    Sig -->|"2. recall() & reflect()"| HS["Hindsight Cloud (prod-core)"]
-    UI -->|"+ Log Incident / Feedback"| API
-    API -->|"retain() & list_memories()"| HS
-
-    HS -->|"Matched Memories + Pattern Synthesis"| Groq["Groq (openai/gpt-oss-120b)"]
-    Groq -->|"Structured JSON Verdict + Blast Radius + Checklist"| API
-    API --> UI
-    API --> Band
+    HS -->|"Matched Memories + Pattern Synthesis"| Groq["Groq - openai/gpt-oss-120b"]
+    Groq -->|"Structured Verdict + Blast Radius + Checklist"| API
 ```
 
 ### Architecture Breakdown
