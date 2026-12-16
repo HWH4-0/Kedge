@@ -20,12 +20,13 @@ Post-mortems sit unread in Notion or Slack, and stateless linters/LLMs have zero
 ## What Kedge Does
 
 Kedge acts as a **pre-flight safety anchor** before code ships:
-1. **Retains production scars** (error logs, diff summaries, affected files, and verified fixes) into **Hindsight Cloud**.
-2. **Recalls & Reflects** over organizational history whenever a new PR diff, public GitHub PR URL, or local `git diff` is checked.
-3. **Proves the Memory Delta** side-by-side:
+1. **Codebase Scar Map (Live Hindsight Hotspots):** Aggregates live entities from Hindsight Cloud (`list_memories`) into a top-of-console fault-line strip (`auth.py`, `WEBHOOK_SECRET`, `SPF`, `Node.js`, `/api/export`) so teams immediately see where their codebase is most fragile.
+2. **Smart Stack-Trace Auto-Parser (Solves Cold Start):** Paste *any* raw Sentry trace, Render log, or Slack error into `+ Log Incident` → Groq (`openai/gpt-oss-120b`) auto-extracts the structured `title`, `error_log`, `diff_summary`, and `fix` and retains it into Hindsight Cloud in one click.
+3. **AST + Semantic Signal Extraction:** Combines Python `ast` parsing (functions, classes, imports) with uppercase env var detection and universal production-risk patterns (SQL DDL locks, missing HTTP timeouts, auth middleware bypasses, DB pool exhaustion, serverless/DNS configs).
+4. **Proves the Memory Delta Inline:**
    * **Without Memory (Stateless LLM):** Generic code-style advice (*"Syntax looks valid, run unit tests."*).
-   * **With Kedge (Hindsight Memory):** Flags the exact risk score, cites the past outage, maps the downstream **Blast Radius**, synthesizes cross-incident patterns via `Hindsight.reflect()`, and generates an actionable **Pre-Flight Checklist**.
-4. **Gates Local Pushes via Band AI Desktop:** Developers run `band_preflight.py` inside Band AI Desktop to catch high-risk diffs before `git push`.
+   * **With Kedge (Hindsight Memory):** Shows an inline **Baseline vs. Kedge** score delta, cites the exact past outage, maps the downstream **Blast Radius**, synthesizes cross-incident patterns via `Hindsight.reflect()`, and generates an actionable **Pre-Flight Checklist**.
+5. **Gates Local Pushes via Band AI Desktop:** Developers run `band_preflight.py` inside Band AI Desktop to catch high-risk diffs before `git push`.
 
 ---
 
@@ -84,10 +85,11 @@ flowchart LR
 | :--- | :--- | :--- |
 | `GET` | `/health` | Returns service status, active Hindsight `bank_id`, and Groq model. |
 | `GET` | `/api/memories` | Lists live retained memories and total count from Hindsight Cloud. |
-| `POST` | `/api/seed` | Seeds the 5 starter production incidents into Hindsight Cloud. |
+| `POST` | `/api/seed` | Seeds 10 universal & stack production incidents into Hindsight Cloud. |
 | `POST` | `/api/incidents` | Retains a new incident or outcome feedback into Hindsight Cloud. |
+| `POST` | `/api/parse-incident` | Auto-extracts structured incident fields from raw stack traces via Groq. |
 | `POST` | `/api/fetch-pr` | Fetches the `.diff` of any public GitHub Pull Request URL. |
-| `POST` | `/api/analyze` | Runs signal extraction, Hindsight `recall` + `reflect`, and Groq JSON verdict. |
+| `POST` | `/api/analyze` | Runs AST + pattern signal extraction, Hindsight `recall` + `reflect`, and Groq JSON verdict. |
 
 ---
 
