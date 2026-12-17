@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import subprocess
 import threading
 import time
@@ -12,7 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from groq import Groq
 from hindsight_client import Hindsight
@@ -38,7 +39,13 @@ _bank_init_lock = threading.Lock()
 _initialized_banks: set[tuple[str, str]] = set()
 _baseline_cache_lock = threading.Lock()
 _baseline_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
-BASELINE_CACHE_TTL_SECONDS = 20.0
+_baseline_inflight: Dict[Tuple[str, str], threading.Event] = {}
+BASELINE_CACHE_TTL_SECONDS = 60.0
+
+_auth_lock = threading.Lock()
+_auth_sessions: Dict[str, Dict[str, Any]] = {}
+_revoked_token_hashes: set[str] = set()
+SESSION_TTL_SECONDS = 86400
 
 app = FastAPI(title="Kedge API", version="0.1.0")
 
@@ -186,6 +193,14 @@ def get_groq() -> Groq:
     return Groq(api_key=GROQ_API_KEY)
 
 
+VALID_RECORD_TYPES = {
+    "confirmed_incident",
+    "false_alarm",
+    "unverified_assessment",
+    "historical_feedback",
+}
+
+
 class AnalyzeRequest(BaseModel):
     diff_text: str
     use_memory: bool = True
@@ -196,6 +211,7 @@ class IncidentRequest(BaseModel):
     error_log: str
     diff_summary: str = ""
     fix: str = ""
+    record_type: str = "confirmed_incident"
 
 
 class FetchPRRequest(BaseModel):
@@ -204,6 +220,45 @@ class FetchPRRequest(BaseModel):
 
 class ParseIncidentRequest(BaseModel):
     raw_log: str
+
+
+class LoginRequest(BaseModel):
+    email: str
+    workspace: str = "prod-core"
+
+
+class LogoutRequest(BaseModel):
+    token: Optional[str] = None
+
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _extract_bearer_token(authorization: Optional[str]) -> Optional[str]:
+    if not authorization:
+        return None
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+        return parts[1].strip()
+    return None
+
+
+def _validate_session_token(token: Optional[str]) -> Dict[str, Any]:
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    token_hash = _hash_token(token)
+    now = time.time()
+    with _auth_lock:
+        if token_hash in _revoked_token_hashes:
+            raise HTTPException(status_code=401, detail="Session has been signed out")
+        session = _auth_sessions.get(token_hash)
+        if not session:
+            raise HTTPException(status_code=401, detail="Invalid or expired session")
+        if session["expires_at"] <= now:
+            _auth_sessions.pop(token_hash, None)
+            raise HTTPException(status_code=401, detail="Session expired")
+        return dict(session)
 
 
 GENERIC_STOPWORDS = {
@@ -543,12 +598,66 @@ def _token_in_text(token: str, text_lower: str) -> bool:
     return bool(re.search(rf"(?<![a-z0-9_]){re.escape(token)}(?![a-z0-9_])", text_lower))
 
 
-def classify_memory_relevance(item: Any, ctx: Dict[str, Any]) -> Dict[str, Any]:
-    """Classify a single Hindsight RecallResult as direct, indirect, or unrelated."""
+FALSE_ALARM_PATTERNS = (
+    "false alarm",
+    "false-alarm",
+    "false positive",
+    "downrank this pattern",
+    "downrank the pattern",
+    "marked pre-flight warning as false alarm",
+    "record type: false_alarm",
+    "no operational impact",
+    "deemed safe",
+)
+
+UNVERIFIED_ASSESSMENT_PATTERNS = (
+    "record type: unverified_assessment",
+    "confirmed risk:",
+    "unverified assessment",
+    "preliminary assessment",
+    "pre-flight warning",
+    "flagged during review",
+)
+
+FEEDBACK_PATTERNS = (
+    "record type: historical_feedback",
+    "feedback note",
+    "review note",
+    "operator note",
+)
+
+
+def detect_record_type(text: str, metadata: Optional[Dict[str, Any]] = None) -> str:
+    """Classify memory provenance into confirmed_incident, false_alarm, unverified_assessment, or historical_feedback."""
+    if isinstance(metadata, dict):
+        meta_type = str(metadata.get("record_type", "")).strip().lower()
+        if meta_type in VALID_RECORD_TYPES:
+            return meta_type
+
+    low = (text or "").lower()
+    if any(pat in low for pat in FALSE_ALARM_PATTERNS):
+        return "false_alarm"
+    if any(pat in low for pat in UNVERIFIED_ASSESSMENT_PATTERNS):
+        return "unverified_assessment"
+    if any(pat in low for pat in FEEDBACK_PATTERNS):
+        return "historical_feedback"
+    return "confirmed_incident"
+
+
+def classify_memory_relevance(
+    item: Any,
+    ctx: Dict[str, Any],
+    *,
+    forced_record_type: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Classify a single Hindsight RecallResult by both record_type and technical relevance."""
     text = str(getattr(item, "text", "") or "").strip()
     memory_id = str(getattr(item, "id", "") or "")
     metadata = getattr(item, "metadata", None)
-    incident_id = extract_incident_id(text, metadata if isinstance(metadata, dict) else None)
+    meta_dict = metadata if isinstance(metadata, dict) else None
+    incident_id = extract_incident_id(text, meta_dict)
+    record_type = forced_record_type or detect_record_type(text, meta_dict)
+
     raw_entities = getattr(item, "entities", None) or []
     if isinstance(raw_entities, str):
         entities_list = [e.strip() for e in raw_entities.split(",") if e.strip()]
@@ -559,25 +668,6 @@ def classify_memory_relevance(item: Any, ctx: Dict[str, Any]) -> Dict[str, Any]:
     reranker_score = score_breakdown.get("reranker") if score_breakdown else None
 
     search_surface = f"{text}\n{' '.join(entities_list)}".lower()
-
-    # Do not treat false-alarm downrank feedback notes as historical production incidents
-    is_false_alarm_note = (
-        "false alarm" in search_surface
-        or "downrank this pattern" in search_surface
-        or "downrank the pattern" in search_surface
-    )
-    if is_false_alarm_note:
-        return {
-            "memory_id": memory_id,
-            "incident_id": incident_id,
-            "text": text,
-            "entities": entities_list[:5],
-            "relevance": "unrelated",
-            "relevance_reason": "Excluded: false-alarm feedback note (not a historical failure incident)",
-            "score": score,
-            "scores": score_breakdown,
-            "included_in_analysis": False,
-        }
 
     matched_strong = [a for a in ctx["strong_anchors"] if _token_in_text(a, search_surface)]
     matched_secondary = [a for a in ctx["secondary_anchors"] if _token_in_text(a, search_surface)]
@@ -609,7 +699,28 @@ def classify_memory_relevance(item: Any, ctx: Dict[str, Any]) -> Dict[str, Any]:
         reason_parts.append(f"Shared failure domain: {', '.join(labels)}")
     if not reason_parts and matched_secondary and relevance == "indirect":
         reason_parts.append(f"Shared symbol ({', '.join(matched_secondary[:2])}) with high semantic match")
-    if relevance == "unrelated":
+
+    is_incident_evidence = (
+        record_type == "confirmed_incident" and relevance in ("direct", "indirect")
+    )
+
+    if record_type == "false_alarm" and relevance in ("direct", "indirect"):
+        reason_parts.append(
+            "False-alarm feedback: previously marked safe / not a production outage (preserved as context only, excluded from incident citations)"
+        )
+    elif record_type == "false_alarm":
+        reason_parts.append(
+            "Excluded: false-alarm feedback note unrelated to this PR"
+        )
+    elif record_type == "unverified_assessment" and relevance in ("direct", "indirect"):
+        reason_parts.append(
+            "Unverified assessment: not a confirmed production outage (excluded from incident evidence)"
+        )
+    elif record_type == "historical_feedback" and relevance in ("direct", "indirect"):
+        reason_parts.append(
+            "Historical feedback note: not a confirmed production outage"
+        )
+    elif relevance == "unrelated":
         reason_parts.append(
             "Excluded: no shared changed files, technical anchors, or failure-mode domains with this PR"
         )
@@ -619,21 +730,58 @@ def classify_memory_relevance(item: Any, ctx: Dict[str, Any]) -> Dict[str, Any]:
         "incident_id": incident_id,
         "text": text,
         "entities": entities_list[:5],
+        "record_type": record_type,
         "relevance": relevance,
         "relevance_reason": "; ".join(reason_parts),
         "score": score,
         "scores": score_breakdown,
-        "included_in_analysis": relevance in ("direct", "indirect"),
+        "included_in_analysis": is_incident_evidence,
+        "included_as_incident_evidence": is_incident_evidence,
     }
+
+
+def classify_memory_batch(candidates: List[Any], ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Cross-link record_type across memory chunks sharing an incident_id before classifying relevance."""
+    incident_types: Dict[str, str] = {}
+    type_priority = {
+        "false_alarm": 4,
+        "unverified_assessment": 3,
+        "historical_feedback": 2,
+        "confirmed_incident": 1,
+    }
+    for item in candidates:
+        text = str(getattr(item, "text", "") or "").strip()
+        metadata = getattr(item, "metadata", None)
+        meta_dict = metadata if isinstance(metadata, dict) else None
+        inc_id = extract_incident_id(text, meta_dict)
+        rtype = detect_record_type(text, meta_dict)
+        if inc_id:
+            prev = incident_types.get(inc_id)
+            if prev is None or type_priority[rtype] > type_priority[prev]:
+                incident_types[inc_id] = rtype
+
+    classified: List[Dict[str, Any]] = []
+    for item in candidates:
+        text = str(getattr(item, "text", "") or "").strip()
+        metadata = getattr(item, "metadata", None)
+        meta_dict = metadata if isinstance(metadata, dict) else None
+        inc_id = extract_incident_id(text, meta_dict)
+        forced_type = incident_types.get(inc_id) if inc_id else None
+        classified.append(classify_memory_relevance(item, ctx, forced_record_type=forced_type))
+    return classified
 
 
 def select_supporting_memories(
     classified: List[Dict[str, Any]],
     max_items: int = 5,
 ) -> List[Dict[str, Any]]:
-    """Prioritize direct matches over indirect ones and deduplicate near-identical facts."""
-    ordered = [m for m in classified if m["relevance"] == "direct"] + [
-        m for m in classified if m["relevance"] == "indirect"
+    """Prioritize direct confirmed incidents over indirect ones and deduplicate near-identical facts."""
+    ordered = [
+        m for m in classified
+        if m["included_as_incident_evidence"] and m["relevance"] == "direct"
+    ] + [
+        m for m in classified
+        if m["included_as_incident_evidence"] and m["relevance"] == "indirect"
     ]
     selected: List[Dict[str, Any]] = []
     seen_fingerprints = set()
@@ -643,6 +791,28 @@ def select_supporting_memories(
         if fingerprint in seen_fingerprints:
             continue
         seen_fingerprints.add(fingerprint)
+        selected.append(mem)
+        if len(selected) >= max_items:
+            break
+    return selected
+
+
+def select_false_alarm_matches(
+    classified: List[Dict[str, Any]],
+    max_items: int = 3,
+) -> List[Dict[str, Any]]:
+    """Collect deduplicated false-alarm records matching this PR for transparent contextual display."""
+    matches = [
+        m for m in classified
+        if m["record_type"] == "false_alarm" and m["relevance"] in ("direct", "indirect")
+    ]
+    selected: List[Dict[str, Any]] = []
+    seen = set()
+    for mem in matches:
+        key = mem.get("incident_id") or mem["text"][:80].lower()
+        if key in seen:
+            continue
+        seen.add(key)
         selected.append(mem)
         if len(selected) >= max_items:
             break
@@ -682,6 +852,61 @@ def ground_cited_incidents(
 @app.get("/health")
 def health():
     return {"status": "ok", "bank_id": HINDSIGHT_BANK_ID, "model": GROQ_MODEL}
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: LoginRequest):
+    email = payload.email.strip()
+    workspace = payload.workspace.strip() or "prod-core"
+    if not email or "@" not in email:
+        raise HTTPException(status_code=400, detail="Valid work email is required")
+    if not re.match(r"^[A-Za-z0-9_-]{1,64}$", workspace):
+        raise HTTPException(status_code=400, detail="Workspace must match ^[A-Za-z0-9_-]{1,64}$")
+
+    token = secrets.token_urlsafe(32)
+    token_hash = _hash_token(token)
+    now = time.time()
+    expires_at = now + SESSION_TTL_SECONDS
+    with _auth_lock:
+        _auth_sessions[token_hash] = {
+            "email": email,
+            "workspace": workspace,
+            "created_at": now,
+            "expires_at": expires_at,
+        }
+    return {
+        "token": token,
+        "email": email,
+        "workspace": workspace,
+        "expires_at": expires_at,
+    }
+
+
+@app.get("/api/auth/session")
+def auth_session(authorization: Optional[str] = Header(default=None)):
+    token = _extract_bearer_token(authorization)
+    session = _validate_session_token(token)
+    return {
+        "authenticated": True,
+        "email": session["email"],
+        "workspace": session["workspace"],
+        "expires_at": session["expires_at"],
+    }
+
+
+@app.post("/api/auth/logout")
+def auth_logout(
+    payload: Optional[LogoutRequest] = None,
+    authorization: Optional[str] = Header(default=None),
+):
+    token = _extract_bearer_token(authorization) or (payload.token.strip() if payload and payload.token else None)
+    if not token:
+        return {"status": "logged_out", "invalidated": False}
+    token_hash = _hash_token(token)
+    with _auth_lock:
+        existed = _auth_sessions.pop(token_hash, None) is not None
+        _revoked_token_hashes.add(token_hash)
+    return {"status": "logged_out", "invalidated": existed}
 
 
 @app.get("/api/memories")
@@ -742,6 +967,11 @@ def log_incident(payload: IncidentRequest):
     try:
         t0 = time.perf_counter()
         inc_id = f"inc-{int(time.time())}"
+        record_type = (
+            payload.record_type
+            if payload.record_type in VALID_RECORD_TYPES
+            else "confirmed_incident"
+        )
         memory_text = format_incident_memory(
             {
                 "id": inc_id,
@@ -752,6 +982,8 @@ def log_incident(payload: IncidentRequest):
                 "fix": payload.fix,
             }
         )
+        if record_type != "confirmed_incident":
+            memory_text = f"[Record Type: {record_type}] {memory_text}"
         retain_kwargs: Dict[str, Any] = {
             "bank_id": HINDSIGHT_BANK_ID,
             "content": memory_text,
@@ -761,7 +993,11 @@ def log_incident(payload: IncidentRequest):
             if "metadata" in sig.parameters or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             ):
-                retain_kwargs["metadata"] = {"incident_id": inc_id, "title": payload.title[:120]}
+                retain_kwargs["metadata"] = {
+                    "incident_id": inc_id,
+                    "record_type": record_type,
+                    "title": payload.title[:120],
+                }
         except (TypeError, ValueError):
             pass
         _run_hindsight_op(
@@ -770,7 +1006,12 @@ def log_incident(payload: IncidentRequest):
             operation="retain",
         )
         latency_ms = int((time.perf_counter() - t0) * 1000)
-        return {"status": "retained", "incident_id": inc_id, "latency_ms": latency_ms}
+        return {
+            "status": "retained",
+            "incident_id": inc_id,
+            "record_type": record_type,
+            "latency_ms": latency_ms,
+        }
     finally:
         if hasattr(client, "close"):
             client.close()
@@ -877,56 +1118,75 @@ def _normalize_verdict(parsed: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def run_stateless_assessment(diff_text: str) -> Dict[str, Any]:
-    """Run the deterministic baseline PR assessment using only the diff."""
+    """Run the deterministic baseline PR assessment with singleflight sharing for concurrent requests."""
     diff_hash = hashlib.sha256(diff_text.encode("utf-8", errors="ignore")).hexdigest()
     cache_key = (GROQ_MODEL, diff_hash)
-    now = time.monotonic()
+    inflight_event: Optional[threading.Event] = None
+    is_leader = False
 
-    with _baseline_cache_lock:
-        cached = _baseline_cache.get(cache_key)
-        if cached and (now - cached[0]) < BASELINE_CACHE_TTL_SECONDS:
-            return json.loads(json.dumps(cached[1]))
+    while True:
+        now = time.monotonic()
+        with _baseline_cache_lock:
+            cached = _baseline_cache.get(cache_key)
+            if cached and (now - cached[0]) < BASELINE_CACHE_TTL_SECONDS:
+                return json.loads(json.dumps(cached[1]))
+            existing_event = _baseline_inflight.get(cache_key)
+            if existing_event is None:
+                inflight_event = threading.Event()
+                _baseline_inflight[cache_key] = inflight_event
+                is_leader = True
+                break
+        existing_event.wait(timeout=30.0)
+        with _baseline_cache_lock:
+            cached = _baseline_cache.get(cache_key)
+            if cached and (time.monotonic() - cached[0]) < BASELINE_CACHE_TTL_SECONDS:
+                return json.loads(json.dumps(cached[1]))
 
-    system_prompt = (
-        "You are Kedge, a pre-flight release risk analyzer performing a stateless code/diff review. "
-        "Return ONLY valid JSON matching this exact schema:\n"
-        "{\n"
-        '  "risk_level": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",\n'
-        '  "risk_score": integer 0-100,\n'
-        '  "headline": "concise 1-line summary",\n'
-        '  "explanation": "2-sentence explanation grounded strictly in the diff",\n'
-        '  "blast_radius": ["Service or system 1"],\n'
-        '  "checklist": ["actionable step 1", "actionable step 2"],\n'
-        '  "cited_incidents": []\n'
-        "}\n"
-        f"{BASE_SCORING_RUBRIC}"
-        "Evaluate ONLY the diff itself. Set cited_incidents to [] and keep blast_radius empty for low-risk code/test changes."
-    )
-    user_prompt = f"PR Diff:\n```\n{diff_text}\n```"
+    try:
+        system_prompt = (
+            "You are Kedge, a pre-flight release risk analyzer performing a stateless code/diff review. "
+            "Return ONLY valid JSON matching this exact schema:\n"
+            "{\n"
+            '  "risk_level": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",\n'
+            '  "risk_score": integer 0-100,\n'
+            '  "headline": "concise 1-line summary",\n'
+            '  "explanation": "2-sentence explanation grounded strictly in the diff",\n'
+            '  "blast_radius": ["Service or system 1"],\n'
+            '  "checklist": ["actionable step 1", "actionable step 2"],\n'
+            '  "cited_incidents": []\n'
+            "}\n"
+            f"{BASE_SCORING_RUBRIC}"
+            "Evaluate ONLY the diff itself. Set cited_incidents to [] and keep blast_radius empty for low-risk code/test changes."
+        )
+        user_prompt = f"PR Diff:\n```\n{diff_text}\n```"
 
-    groq = get_groq()
-    completion = groq.chat.completions.create(
-        model=GROQ_MODEL,
-        temperature=0.0,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-    )
-    parsed = json.loads(completion.choices[0].message.content or "{}")
-    verdict = _normalize_verdict(parsed)
-    verdict["cited_incidents"] = []
-    if verdict["risk_level"] == "LOW":
-        verdict["blast_radius"] = []
+        groq = get_groq()
+        completion = groq.chat.completions.create(
+            model=GROQ_MODEL,
+            temperature=0.0,
+            response_format={"type": "json_object"},
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        )
+        parsed = json.loads(completion.choices[0].message.content or "{}")
+        verdict = _normalize_verdict(parsed)
+        verdict["cited_incidents"] = []
+        if verdict["risk_level"] == "LOW":
+            verdict["blast_radius"] = []
 
-    with _baseline_cache_lock:
-        # Bound cache size to avoid unbounded growth
-        if len(_baseline_cache) >= 64:
-            _baseline_cache.clear()
-        _baseline_cache[cache_key] = (now, json.loads(json.dumps(verdict)))
+        with _baseline_cache_lock:
+            if len(_baseline_cache) >= 64:
+                _baseline_cache.clear()
+            _baseline_cache[cache_key] = (time.monotonic(), json.loads(json.dumps(verdict)))
 
-    return verdict
+        return verdict
+    finally:
+        if is_leader and inflight_event is not None:
+            with _baseline_cache_lock:
+                _baseline_inflight.pop(cache_key, None)
+            inflight_event.set()
 
 
 def run_memory_grounded_assessment(
@@ -1006,6 +1266,7 @@ def analyze_diff(payload: AnalyzeRequest):
                 "score_delta": 0,
                 "baseline_risk_level": baseline["risk_level"],
                 "baseline_risk_score": baseline["risk_score"],
+                "false_alarm_context_count": 0,
             },
             "inspector": {
                 "signals_extracted": signals,
@@ -1018,7 +1279,11 @@ def analyze_diff(payload: AnalyzeRequest):
                 "direct_count": 0,
                 "indirect_count": 0,
                 "excluded_count": 0,
+                "false_alarm_count": 0,
+                "unverified_count": 0,
+                "feedback_count": 0,
                 "supporting_incident_ids": [],
+                "false_alarm_matches": [],
                 "recalled_memories": [],
                 "hindsight_status": "disabled",
                 "memory_error": None,
@@ -1028,6 +1293,7 @@ def analyze_diff(payload: AnalyzeRequest):
     raw_memories: List[str] = []
     classified_memories: List[Dict[str, Any]] = []
     supporting_memories: List[Dict[str, Any]] = []
+    false_alarm_matches: List[Dict[str, Any]] = []
     recall_latency_ms = 0
     pattern_insight = ""
     reflect_latency_ms = 0
@@ -1059,8 +1325,9 @@ def analyze_diff(payload: AnalyzeRequest):
             ][:10]
             total_retrieved = len(candidates)
 
-            classified_memories = [classify_memory_relevance(m, ctx) for m in candidates]
+            classified_memories = classify_memory_batch(candidates, ctx)
             supporting_memories = select_supporting_memories(classified_memories, max_items=5)
+            false_alarm_matches = select_false_alarm_matches(classified_memories, max_items=3)
             raw_memories = [m["text"] for m in supporting_memories]
 
             if supporting_memories:
@@ -1080,10 +1347,10 @@ def analyze_diff(payload: AnalyzeRequest):
                             query=(
                                 "In at most 2 concise plain-text sentences (no markdown headers, no bullets, no asterisks), "
                                 "summarize recurring failure patterns and blast radius ONLY across the directly or indirectly "
-                                f"relevant incidents ({', '.join(supporting_ids) or 'matched records'}). "
-                                "Distinguish direct matches from indirect patterns, and do NOT pull in unrelated infrastructure incidents."
+                                f"relevant confirmed incidents ({', '.join(supporting_ids) or 'matched records'}). "
+                                "Distinguish direct matches from indirect patterns, and do NOT pull in unrelated infrastructure incidents or false alarms."
                             ),
-                            context=f"Relevant matched incidents for signals ({', '.join(signals)}):\n{supporting_context}",
+                            context=f"Relevant confirmed incidents for signals ({', '.join(signals)}):\n{supporting_context}",
                             budget="low",
                         ),
                         operation="reflect",
@@ -1105,6 +1372,7 @@ def analyze_diff(payload: AnalyzeRequest):
             logger.warning("Hindsight recall failed, falling back to stateless: %s", exc.detail)
             classified_memories = []
             supporting_memories = []
+            false_alarm_matches = []
             raw_memories = []
             total_retrieved = 0
         except Exception as exc:
@@ -1113,16 +1381,36 @@ def analyze_diff(payload: AnalyzeRequest):
             logger.warning("Hindsight recall error, falling back to stateless: %s", exc)
             classified_memories = []
             supporting_memories = []
+            false_alarm_matches = []
             raw_memories = []
             total_retrieved = 0
         finally:
             if hasattr(hindsight, "close"):
                 hindsight.close()
 
-    direct_count = sum(1 for m in classified_memories if m["relevance"] == "direct")
-    indirect_count = sum(1 for m in classified_memories if m["relevance"] == "indirect")
+    direct_count = sum(
+        1 for m in classified_memories if m["included_as_incident_evidence"] and m["relevance"] == "direct"
+    )
+    indirect_count = sum(
+        1 for m in classified_memories if m["included_as_incident_evidence"] and m["relevance"] == "indirect"
+    )
     relevant_count = direct_count + indirect_count
-    excluded_count = sum(1 for m in classified_memories if m["relevance"] == "unrelated")
+    false_alarm_count = sum(1 for m in classified_memories if m["record_type"] == "false_alarm")
+    unverified_count = sum(
+        1
+        for m in classified_memories
+        if m["record_type"] == "unverified_assessment" and m["relevance"] in ("direct", "indirect")
+    )
+    feedback_count = sum(
+        1
+        for m in classified_memories
+        if m["record_type"] == "historical_feedback" and m["relevance"] in ("direct", "indirect")
+    )
+    excluded_count = sum(
+        1
+        for m in classified_memories
+        if not m["included_as_incident_evidence"] and m["record_type"] != "false_alarm"
+    )
     supporting_incident_ids = []
     seen_inc_ids = set()
     for m in supporting_memories:
@@ -1132,24 +1420,54 @@ def analyze_diff(payload: AnalyzeRequest):
             supporting_incident_ids.append(cid)
 
     if not supporting_memories:
-        # Preserve baseline assessment with zero artificial adjustment when no relevant memories exist
+        # Preserve baseline assessment with zero artificial adjustment when no confirmed incidents match
         final_verdict = json.loads(json.dumps(baseline))
+        fa_ids = [m["incident_id"] or m["memory_id"] for m in false_alarm_matches if m.get("incident_id") or m.get("memory_id")]
+        fa_id_text = f" ({', '.join(fa_ids)})" if fa_ids else ""
         if hindsight_status == "unavailable":
             note = "Hindsight memory was unavailable, so this verdict reflects stateless analysis only."
+        elif false_alarm_matches:
+            note = (
+                f"No confirmed production incidents matched this PR. A similar historical assessment{fa_id_text} "
+                "was previously marked as a false alarm (no production outage occurred)."
+            )
         else:
-            note = "No relevant historical incidents matching these files or changes were retrieved from memory."
+            note = "No confirmed production incidents matching these files or changes were retrieved from memory."
+
         base_expl = final_verdict["explanation"].strip()
-        if "no relevant historical" not in base_expl.lower() and "hindsight memory was unavailable" not in base_expl.lower():
+        if note.lower() not in base_expl.lower():
             final_verdict["explanation"] = f"{base_expl} {note}".strip()
         final_verdict["cited_incidents"] = []
-        memory_impact = {
-            "has_impact": False,
-            "impact_label": "No impact",
-            "assessment_change": "None due to memory",
-            "score_delta": 0,
-            "baseline_risk_level": baseline["risk_level"],
-            "baseline_risk_score": baseline["risk_score"],
-        }
+
+        # False-alarm downrank learning: if stateless flagged a false-positive warning (>25)
+        # while a direct prior false alarm matched this exact pattern, reduce to LOW (15)
+        has_direct_fa = any(m["relevance"] == "direct" for m in false_alarm_matches)
+        if has_direct_fa and baseline["risk_score"] > 25:
+            final_verdict["risk_level"] = "LOW"
+            final_verdict["risk_score"] = 15
+            final_verdict["blast_radius"] = []
+            score_delta = final_verdict["risk_score"] - baseline["risk_score"]
+            memory_impact = {
+                "has_impact": True,
+                "impact_label": "False-alarm downrank",
+                "assessment_change": (
+                    f"{score_delta:+d} pts ({baseline['risk_level']} → LOW via false-alarm feedback{fa_id_text})"
+                ),
+                "score_delta": score_delta,
+                "baseline_risk_level": baseline["risk_level"],
+                "baseline_risk_score": baseline["risk_score"],
+                "false_alarm_context_count": len(false_alarm_matches),
+            }
+        else:
+            memory_impact = {
+                "has_impact": False,
+                "impact_label": "No impact",
+                "assessment_change": "None due to memory",
+                "score_delta": 0,
+                "baseline_risk_level": baseline["risk_level"],
+                "baseline_risk_score": baseline["risk_score"],
+                "false_alarm_context_count": len(false_alarm_matches),
+            }
     else:
         final_verdict = run_memory_grounded_assessment(
             payload.diff_text,
@@ -1180,6 +1498,7 @@ def analyze_diff(payload: AnalyzeRequest):
             "score_delta": score_delta,
             "baseline_risk_level": baseline["risk_level"],
             "baseline_risk_score": baseline["risk_score"],
+            "false_alarm_context_count": len(false_alarm_matches),
         }
 
     return {
@@ -1197,7 +1516,11 @@ def analyze_diff(payload: AnalyzeRequest):
             "direct_count": direct_count,
             "indirect_count": indirect_count,
             "excluded_count": excluded_count,
+            "false_alarm_count": false_alarm_count,
+            "unverified_count": unverified_count,
+            "feedback_count": feedback_count,
             "supporting_incident_ids": supporting_incident_ids,
+            "false_alarm_matches": false_alarm_matches,
             "recalled_memories": classified_memories,
             "hindsight_status": hindsight_status,
             "memory_error": memory_error,

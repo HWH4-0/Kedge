@@ -1,8 +1,10 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { analyzeDiff, fetchGitHubPR, fetchLocalDiff, fetchMemories, logIncident, seedIncidents } from "@/lib/api";
+import { clearStoredSession, getStoredSession, signOutSession, verifyActiveSession } from "@/lib/auth";
 import { PRESET_DIFFS } from "@/lib/presets";
 import {
   AnalyzeResponse,
@@ -32,6 +34,11 @@ function extractFileName(diff: string, fallback: string) {
 }
 
 export default function KedgeDashboard() {
+  const router = useRouter();
+  const [authState, setAuthState] = useState<"checking" | "authenticated" | "unauthenticated">("checking");
+  const [sessionEmail, setSessionEmail] = useState<string>("");
+  const [signingOut, setSigningOut] = useState(false);
+
   const [selectedPresetId, setSelectedPresetId] = useState(PRESET_DIFFS[0].id);
   const [diffText, setDiffText] = useState(PRESET_DIFFS[0].diff);
   const [prUrl, setPrUrl] = useState("");
@@ -55,7 +62,82 @@ export default function KedgeDashboard() {
   const [feedbackSent, setFeedbackSent] = useState<"confirmed" | "false_alarm" | null>(null);
   const [events, setEvents] = useState<MemoryEvent[]>([]);
 
+  const resetAuthenticatedState = useCallback(() => {
+    setSessionEmail("");
+    setSeededCount(0);
+    setLiveMemories([]);
+    setWithoutMemory(null);
+    setWithMemory(null);
+    setEvents([]);
+    setDrawerOpen(false);
+    setModalOpen(false);
+    setErrorMsg(null);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function enforceAuth() {
+      const session = getStoredSession();
+      if (!session) {
+        if (!cancelled) {
+          resetAuthenticatedState();
+          setAuthState("unauthenticated");
+          router.replace("/login");
+        }
+        return;
+      }
+      if (!cancelled) {
+        setSessionEmail(session.email);
+        setAuthState("authenticated");
+      }
+      const check = await verifyActiveSession(session.token);
+      if (!cancelled && check.unauthorized) {
+        clearStoredSession();
+        resetAuthenticatedState();
+        setAuthState("unauthenticated");
+        router.replace("/login");
+      }
+    }
+
+    void enforceAuth();
+
+    function onPageShow() {
+      if (!getStoredSession()) {
+        resetAuthenticatedState();
+        setAuthState("unauthenticated");
+        router.replace("/login");
+      }
+    }
+
+    function onStorage(e: StorageEvent) {
+      if (e.key === "kedge_session" && !getStoredSession()) {
+        resetAuthenticatedState();
+        setAuthState("unauthenticated");
+        router.replace("/login");
+      }
+    }
+
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, [resetAuthenticatedState, router]);
+
+  async function handleSignOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    resetAuthenticatedState();
+    await signOutSession();
+    setAuthState("unauthenticated");
+    router.replace("/login");
+  }
+
   const refreshMemories = useCallback(async () => {
+    if (authState !== "authenticated") return;
     try {
       const data = await fetchMemories(useMock);
       setSeededCount(data.total);
@@ -63,9 +145,10 @@ export default function KedgeDashboard() {
     } catch {
       // Backend might be offline; keep current state
     }
-  }, [useMock]);
+  }, [authState, useMock]);
 
   useEffect(() => {
+    if (authState !== "authenticated") return;
     let cancelled = false;
     fetchMemories(useMock)
       .then((data) => {
@@ -80,7 +163,7 @@ export default function KedgeDashboard() {
     return () => {
       cancelled = true;
     };
-  }, [useMock]);
+  }, [authState, useMock]);
 
   function nowLabel() {
     return new Date().toLocaleTimeString([], {
@@ -243,11 +326,21 @@ export default function KedgeDashboard() {
     .sort((a, b) => b[1] - a[1])
     .slice(0, 5);
 
+  if (authState !== "authenticated") {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#FAFAFA] text-zinc-500 text-xs font-mono">
+        {authState === "checking"
+          ? "Verifying workspace session..."
+          : "Redirecting to sign in..."}
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col bg-[#FAFAFA] text-[#111827]">
       {/* Minimal Top Bar */}
       <header className="border-b border-zinc-200 bg-white/90 backdrop-blur sticky top-0 z-30">
-        <div className="mx-auto max-w-5xl px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+        <div className="mx-auto max-w-5xl px-4 sm:px-6 min-h-14 py-2 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <Link
               href="/"
@@ -279,7 +372,7 @@ export default function KedgeDashboard() {
             <span className="text-xs font-medium text-zinc-500">Console</span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setUseMock((m) => !m)}
@@ -318,6 +411,32 @@ export default function KedgeDashboard() {
                   ? ` · ${withMemory.inspector.recall_latency_ms}ms`
                   : ""}
               </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSignOut}
+              disabled={signingOut}
+              title={sessionEmail ? `Signed in as ${sessionEmail}` : "Sign out of Kedge"}
+              aria-label="Sign Out"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:border-red-200 hover:bg-red-50/70 hover:text-red-700 focus:outline-none focus:ring-2 focus:ring-orange-500/40 disabled:opacity-50 transition"
+            >
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="h-3.5 w-3.5 shrink-0"
+              >
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                <polyline points="16 17 21 12 16 7" />
+                <line x1="21" y1="12" x2="9" y2="12" />
+              </svg>
+              <span>{signingOut ? "Signing out..." : "Sign Out"}</span>
             </button>
           </div>
         </div>
@@ -533,35 +652,35 @@ export default function KedgeDashboard() {
                   withMemory.inspector.total_retrieved ?? withMemory.inspector.memories_matched;
                 const relevantCount =
                   withMemory.inspector.relevant_count ?? withMemory.inspector.memories_matched;
+                const falseAlarmCount = withMemory.inspector.false_alarm_count ?? 0;
+                const unverifiedCount = withMemory.inspector.unverified_count ?? 0;
                 const excludedCount = withMemory.inspector.excluded_count ?? 0;
                 const supportingIds = withMemory.inspector.supporting_incident_ids ?? [];
-                const backendImpact = withMemory.memory_impact;
-                const effectiveImpact =
-                  relevantCount === 0
-                    ? {
-                        has_impact: false,
-                        impact_label: "No impact",
-                        assessment_change: "None due to memory",
-                      }
-                    : backendImpact
-                    ? backendImpact
-                    : (() => {
-                        const scoreDelta = withMemory.risk_score - withoutMemory.risk_score;
-                        const levelChanged = withMemory.risk_level !== withoutMemory.risk_level;
-                        const changed =
-                          levelChanged || scoreDelta !== 0 || withMemory.cited_incidents.length > 0;
-                        return {
-                          has_impact: changed,
-                          impact_label: changed ? "Memory-influenced" : "No impact",
-                          assessment_change: changed
-                            ? `${scoreDelta >= 0 ? `+${scoreDelta}` : scoreDelta} pts${
-                                levelChanged
-                                  ? ` (${withoutMemory.risk_level} → ${withMemory.risk_level})`
-                                  : ""
-                              }`
-                            : "None due to memory",
-                        };
-                      })();
+                const falseAlarmMatches = withMemory.inspector.false_alarm_matches ?? [];
+                const actualDelta = withMemory.risk_score - withoutMemory.risk_score;
+                const levelChanged = withMemory.risk_level !== withoutMemory.risk_level;
+                const hasCitations = withMemory.cited_incidents.length > 0;
+                const hasImpact =
+                  actualDelta !== 0 || levelChanged || (relevantCount > 0 && hasCitations);
+
+                let impactLabel = "No impact";
+                let assessmentChange = "None due to memory";
+                if (hasImpact) {
+                  impactLabel =
+                    actualDelta < 0 && falseAlarmCount > 0 && relevantCount === 0
+                      ? "False-alarm downrank"
+                      : "Memory-influenced";
+                  if (levelChanged) {
+                    assessmentChange = `${actualDelta >= 0 ? `+${actualDelta}` : actualDelta} pts (${withoutMemory.risk_level} → ${withMemory.risk_level})`;
+                  } else if (actualDelta !== 0) {
+                    assessmentChange = `${actualDelta >= 0 ? `+${actualDelta}` : actualDelta} pts`;
+                  } else if (hasCitations) {
+                    assessmentChange = `Cited ${withMemory.cited_incidents
+                      .slice(0, 3)
+                      .map((c) => c.id)
+                      .join(", ")} (score unchanged at ${withMemory.risk_score}/100)`;
+                  }
+                }
 
                 return (
                   <div className="rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 space-y-1.5 text-xs">
@@ -577,21 +696,31 @@ export default function KedgeDashboard() {
                         <span className="font-mono font-semibold">
                           {withMemory.risk_level} ({withMemory.risk_score}/100)
                         </span>{" "}
-                        · {relevantCount} relevant of {retrievedCount} retrieved
-                        {excludedCount > 0 ? ` (${excludedCount} unrelated excluded)` : ""}
+                        · {relevantCount} incident{relevantCount === 1 ? "" : "s"} of {retrievedCount} retrieved
+                        {falseAlarmCount > 0 ? ` · ${falseAlarmCount} false alarm` : ""}
+                        {unverifiedCount > 0 ? ` · ${unverifiedCount} unverified` : ""}
+                        {excludedCount > 0 ? ` · ${excludedCount} excluded` : ""}
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
                       <span>
-                        Memory impact: <strong className="font-medium text-zinc-700">{effectiveImpact.impact_label}</strong>
-                        {" · "}Assessment change: <strong className="font-medium text-zinc-700">{effectiveImpact.assessment_change}</strong>
+                        Memory impact: <strong className="font-medium text-zinc-700">{impactLabel}</strong>
+                        {" · "}Assessment change: <strong className="font-medium text-zinc-700">{assessmentChange}</strong>
                       </span>
                       {supportingIds.length > 0 && (
                         <span className="font-mono text-zinc-700">
-                          Supporting IDs: {supportingIds.join(", ")}
+                          Confirmed Incident IDs: {supportingIds.join(", ")}
                         </span>
                       )}
                     </div>
+                    {falseAlarmMatches.length > 0 && relevantCount === 0 && (
+                      <div className="text-[11px] text-sky-800 bg-sky-50 border border-sky-200 rounded px-2.5 py-1.5">
+                        False-alarm context: {falseAlarmMatches
+                          .map((m) => m.incident_id || "prior record")
+                          .join(", ")}{" "}
+                        previously marked as a false alarm — preserved as feedback and not cited as a production outage.
+                      </div>
+                    )}
                   </div>
                 );
               })()}
@@ -702,6 +831,7 @@ export default function KedgeDashboard() {
                                 error_log: activeVerdict.explanation,
                                 diff_summary: diffText.slice(0, 240),
                                 fix: activeVerdict.checklist[0] || "Verified pre-flight warning",
+                                record_type: "unverified_assessment",
                               },
                               useMock
                             );
@@ -735,6 +865,7 @@ export default function KedgeDashboard() {
                                 error_log: "User marked pre-flight warning as false alarm",
                                 diff_summary: diffText.slice(0, 240),
                                 fix: "Downrank this pattern for similar diffs",
+                                record_type: "false_alarm",
                               },
                               useMock
                             );
@@ -779,6 +910,9 @@ export default function KedgeDashboard() {
         relevantCount={withMemory?.inspector.relevant_count}
         excludedCount={withMemory?.inspector.excluded_count}
         supportingIncidentIds={withMemory?.inspector.supporting_incident_ids || []}
+        falseAlarmCount={withMemory?.inspector.false_alarm_count}
+        unverifiedCount={withMemory?.inspector.unverified_count}
+        falseAlarmMatches={withMemory?.inspector.false_alarm_matches || []}
         hindsightStatus={withMemory?.inspector.hindsight_status}
         memoryError={withMemory?.inspector.memory_error}
         recallLatencyMs={

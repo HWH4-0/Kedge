@@ -15,6 +15,9 @@ interface MemoryInspectorProps {
   relevantCount?: number;
   excludedCount?: number;
   supportingIncidentIds?: string[];
+  falseAlarmCount?: number;
+  unverifiedCount?: number;
+  falseAlarmMatches?: RecalledMemoryDetail[];
   hindsightStatus?: string;
   memoryError?: string | null;
   recallLatencyMs: number | null;
@@ -33,6 +36,9 @@ export function MemoryInspector({
   relevantCount,
   excludedCount,
   supportingIncidentIds = [],
+  falseAlarmCount = 0,
+  unverifiedCount = 0,
+  falseAlarmMatches = [],
   hindsightStatus,
   memoryError,
   recallLatencyMs,
@@ -44,12 +50,26 @@ export function MemoryInspector({
   const relevantTotal =
     relevantCount ??
     (recalledMemories.length > 0
-      ? recalledMemories.filter((m) => m.included_in_analysis).length
+      ? recalledMemories.filter(
+          (m) => (m.included_as_incident_evidence ?? m.included_in_analysis)
+        ).length
       : rawMemories.length);
+  const falseAlarmTotal =
+    falseAlarmCount ||
+    recalledMemories.filter((m) => m.record_type === "false_alarm").length;
+  const unverifiedTotal =
+    unverifiedCount ||
+    recalledMemories.filter(
+      (m) => m.record_type === "unverified_assessment" && m.relevance !== "unrelated"
+    ).length;
   const excludedTotal =
     excludedCount ??
     (recalledMemories.length > 0
-      ? recalledMemories.filter((m) => !m.included_in_analysis).length
+      ? recalledMemories.filter(
+          (m) =>
+            !(m.included_as_incident_evidence ?? m.included_in_analysis) &&
+            m.record_type !== "false_alarm"
+        ).length
       : 0);
 
   return (
@@ -114,7 +134,8 @@ export function MemoryInspector({
                     Recall Relevance & Filtering
                   </span>
                   <span className="text-[11px] font-mono text-zinc-500">
-                    {retrievedTotal} retrieved · {relevantTotal} relevant · {excludedTotal} excluded
+                    {retrievedTotal} retrieved · {relevantTotal} incident{relevantTotal === 1 ? "" : "s"} · {falseAlarmTotal} false alarm{falseAlarmTotal === 1 ? "" : "s"} · {excludedTotal} excluded
+                    {unverifiedTotal > 0 ? ` · ${unverifiedTotal} unverified` : ""}
                   </span>
                 </div>
 
@@ -125,10 +146,21 @@ export function MemoryInspector({
                   </div>
                 )}
 
+                {falseAlarmMatches.length > 0 && (
+                  <div className="rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-[11px] text-sky-900 space-y-1">
+                    <span className="font-semibold block">
+                      False-Alarm Feedback Preserved ({falseAlarmMatches.length})
+                    </span>
+                    <p className="text-sky-800">
+                      Similar historical assessment(s) marked as false alarm — preserved as context and never cited as a production outage.
+                    </p>
+                  </div>
+                )}
+
                 {supportingIncidentIds.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                      Supporting IDs:
+                      Confirmed Incident IDs:
                     </span>
                     {supportingIncidentIds.map((id) => (
                       <span
@@ -144,24 +176,39 @@ export function MemoryInspector({
                 {recalledMemories.length > 0 ? (
                   <div className="space-y-2">
                     {recalledMemories.map((mem, idx) => {
-                      const badgeClass =
-                        mem.relevance === "direct"
-                          ? "border-emerald-200 bg-emerald-100 text-emerald-800"
-                          : mem.relevance === "indirect"
-                          ? "border-amber-200 bg-amber-100 text-amber-800"
-                          : "border-zinc-200 bg-zinc-100 text-zinc-600";
-                      const cardClass =
-                        mem.relevance === "direct"
-                          ? "border-emerald-200 bg-emerald-50/70 text-emerald-950"
-                          : mem.relevance === "indirect"
-                          ? "border-amber-200 bg-amber-50/60 text-amber-950"
-                          : "border-zinc-200 bg-zinc-50/60 text-zinc-500";
-                      const tierLabel =
-                        mem.relevance === "direct"
-                          ? "DIRECT"
-                          : mem.relevance === "indirect"
-                          ? "INDIRECT"
-                          : "UNRELATED · EXCLUDED";
+                      const rtype = mem.record_type || "confirmed_incident";
+                      const isFalseAlarm = rtype === "false_alarm";
+                      const isUnverified = rtype === "unverified_assessment";
+                      const isFeedback = rtype === "historical_feedback";
+
+                      let badgeClass = "border-zinc-200 bg-zinc-100 text-zinc-600";
+                      let cardClass = "border-zinc-200 bg-zinc-50/60 text-zinc-500";
+                      let tierLabel = "UNRELATED · EXCLUDED";
+
+                      if (isFalseAlarm) {
+                        badgeClass = "border-sky-200 bg-sky-100 text-sky-800";
+                        cardClass = "border-sky-200 bg-sky-50/50 text-sky-950";
+                        tierLabel =
+                          mem.relevance === "unrelated"
+                            ? "FALSE ALARM · UNRELATED"
+                            : "FALSE ALARM FEEDBACK";
+                      } else if (isUnverified && mem.relevance !== "unrelated") {
+                        badgeClass = "border-violet-200 bg-violet-100 text-violet-800";
+                        cardClass = "border-violet-200 bg-violet-50/40 text-violet-950";
+                        tierLabel = "UNVERIFIED ASSESSMENT";
+                      } else if (isFeedback && mem.relevance !== "unrelated") {
+                        badgeClass = "border-zinc-300 bg-zinc-100 text-zinc-700";
+                        cardClass = "border-zinc-200 bg-zinc-50 text-zinc-800";
+                        tierLabel = "HISTORICAL FEEDBACK";
+                      } else if (mem.relevance === "direct") {
+                        badgeClass = "border-emerald-200 bg-emerald-100 text-emerald-800";
+                        cardClass = "border-emerald-200 bg-emerald-50/70 text-emerald-950";
+                        tierLabel = "CONFIRMED · DIRECT";
+                      } else if (mem.relevance === "indirect") {
+                        badgeClass = "border-amber-200 bg-amber-100 text-amber-800";
+                        cardClass = "border-amber-200 bg-amber-50/60 text-amber-950";
+                        tierLabel = "CONFIRMED · INDIRECT";
+                      }
 
                       return (
                         <div

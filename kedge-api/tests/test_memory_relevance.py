@@ -733,20 +733,26 @@ def test_score_consistency_uses_shared_rubric_and_zero_temperature(monkeypatch):
 
 
 def test_false_alarm_feedback_note_excluded_from_outage_evidence(monkeypatch):
+    """Multi-chunk false alarm (like split inc-1797535346 in Hindsight) must be preserved as context, never cited as an outage."""
     candidates = [
         make_recall_item(
-            "uuid-fa",
-            "Incident inc-1797535346 | False Alarm Note: Adding bytearray and memoryview support to fastapi/encoders.py. "
-            "Fix: Downrank this pattern for similar diffs.",
-            entities=["fastapi/encoders.py", "bytearray"],
+            "uuid-fa-1",
+            "Incident inc-1797535346 involves adding bytearray and memoryview support to the JSON encoder in fastapi/encoders.py.",
+            entities=["fastapi/encoders.py", "bytearray", "memoryview"],
             scores={"final": 0.91, "reranker": 0.93, "semantic": 0.89, "keyword": 0.9},
-        )
+        ),
+        make_recall_item(
+            "uuid-fa-2",
+            "The verified fix for incident inc-1797535346 is to downrank the pattern for similar diffs.",
+            entities=["inc-1797535346"],
+            scores={"final": 0.72, "reranker": 0.65, "semantic": 0.6, "keyword": None},
+        ),
     ]
     fake_hs = FakeHindsight(recall_results=candidates)
     fake_groq = RecordingGroq(
         {
             "risk_level": "LOW",
-            "risk_score": 12,
+            "risk_score": 10,
             "headline": "Adding bytearray and memoryview support is low risk",
             "explanation": "Additive encoder change with unit tests.",
             "blast_radius": [],
@@ -758,12 +764,139 @@ def test_false_alarm_feedback_note_excluded_from_outage_evidence(monkeypatch):
     monkeypatch.setattr(main, "get_groq", lambda: fake_groq)
 
     client = TestClient(main.app)
-    res = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": True})
-    assert res.status_code == 200
-    data = res.json()
+    stateless = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": False}).json()
+    data = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": True}).json()
+
+    assert stateless["risk_score"] == data["risk_score"] == 10
     assert data["inspector"]["relevant_count"] == 0
-    assert data["inspector"]["excluded_count"] == 1
-    assert "false-alarm" in data["inspector"]["recalled_memories"][0]["relevance_reason"].lower()
+    assert data["inspector"]["memories_matched"] == 0
+    assert data["inspector"]["false_alarm_count"] == 2
+    assert len(data["inspector"]["false_alarm_matches"]) == 1
+    assert data["inspector"]["false_alarm_matches"][0]["incident_id"] == "inc-1797535346"
+    assert data["inspector"]["recalled_memories"][0]["record_type"] == "false_alarm"
+    assert data["inspector"]["recalled_memories"][0]["included_as_incident_evidence"] is False
     assert data["cited_incidents"] == []
     assert data["memory_impact"]["has_impact"] is False
     assert data["memory_impact"]["impact_label"] == "No impact"
+    assert data["memory_impact"]["assessment_change"] == "None due to memory"
+    assert data["memory_impact"]["score_delta"] == 0
+    assert "false alarm" in data["explanation"].lower()
+
+
+def test_unverified_assessment_excluded_from_confirmed_incident_evidence(monkeypatch):
+    candidates = [
+        make_recall_item(
+            "uuid-unv",
+            "[Record Type: unverified_assessment] [Incident inc-555 | Just now] Title: Confirmed Risk: Encoder warning",
+            entities=["fastapi/encoders.py"],
+            scores={"final": 0.85, "reranker": 0.88, "semantic": 0.8, "keyword": None},
+        )
+    ]
+    fake_hs = FakeHindsight(recall_results=candidates)
+    fake_groq = RecordingGroq(
+        {
+            "risk_level": "LOW",
+            "risk_score": 12,
+            "headline": "Low risk change",
+            "explanation": "Simple type addition.",
+            "blast_radius": [],
+            "checklist": ["Run tests"],
+            "cited_incidents": [],
+        }
+    )
+    monkeypatch.setattr(main, "get_hindsight", lambda: fake_hs)
+    monkeypatch.setattr(main, "get_groq", lambda: fake_groq)
+
+    client = TestClient(main.app)
+    data = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": True}).json()
+    assert data["inspector"]["relevant_count"] == 0
+    assert data["inspector"]["unverified_count"] == 1
+    assert data["inspector"]["recalled_memories"][0]["record_type"] == "unverified_assessment"
+    assert data["inspector"]["recalled_memories"][0]["included_as_incident_evidence"] is False
+    assert data["cited_incidents"] == []
+    assert data["memory_impact"]["has_impact"] is False
+
+
+def test_false_alarm_downranks_false_positive_baseline_without_citing_outage(monkeypatch):
+    candidates = [
+        make_recall_item(
+            "uuid-fa",
+            "Incident inc-1797535346 involves adding bytearray and memoryview support in fastapi/encoders.py. "
+            "Marked pre-flight warning as false alarm; downrank this pattern.",
+            entities=["fastapi/encoders.py", "bytearray"],
+            scores={"final": 0.91, "reranker": 0.93, "semantic": 0.89, "keyword": 0.9},
+        )
+    ]
+    fake_hs = FakeHindsight(recall_results=candidates)
+    fake_groq = RecordingGroq(
+        {
+            "risk_level": "MEDIUM",
+            "risk_score": 45,
+            "headline": "Binary decoding warning",
+            "explanation": "Could raise UnicodeDecodeError on non-UTF-8 bytes.",
+            "blast_radius": ["Serialization"],
+            "checklist": ["Test UTF-8"],
+            "cited_incidents": [],
+        }
+    )
+    monkeypatch.setattr(main, "get_hindsight", lambda: fake_hs)
+    monkeypatch.setattr(main, "get_groq", lambda: fake_groq)
+
+    client = TestClient(main.app)
+    data = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": True}).json()
+    assert data["risk_level"] == "LOW"
+    assert data["risk_score"] == 15
+    assert data["cited_incidents"] == []
+    assert data["memory_impact"]["has_impact"] is True
+    assert data["memory_impact"]["impact_label"] == "False-alarm downrank"
+    assert data["memory_impact"]["score_delta"] == -30
+
+
+def test_concurrent_stateless_and_memory_requests_share_singleflight_baseline(monkeypatch):
+    import concurrent.futures
+
+    call_count = 0
+
+    class SlowGroq:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            time.sleep(0.05)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps(
+                                {
+                                    "risk_level": "LOW",
+                                    "risk_score": 10 if call_count == 1 else 25,
+                                    "headline": "Low risk",
+                                    "explanation": "Safe change.",
+                                    "blast_radius": [],
+                                    "checklist": ["Run tests"],
+                                    "cited_incidents": [],
+                                }
+                            )
+                        )
+                    )
+                ]
+            )
+
+    import time
+    fake_hs = FakeHindsight(recall_results=[])
+    monkeypatch.setattr(main, "get_hindsight", lambda: fake_hs)
+    monkeypatch.setattr(main, "get_groq", lambda: SlowGroq())
+
+    client = TestClient(main.app)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(client.post, "/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": False})
+        f2 = pool.submit(client.post, "/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": True})
+        r1 = f1.result().json()
+        r2 = f2.result().json()
+
+    assert call_count == 1
+    assert r1["risk_score"] == r2["risk_score"] == 10
+    assert r2["memory_impact"]["score_delta"] == 0

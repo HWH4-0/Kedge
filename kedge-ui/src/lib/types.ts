@@ -9,11 +9,18 @@ export interface CitedIncident {
 
 export type MemoryRelevanceTier = "direct" | "indirect" | "unrelated";
 
+export type MemoryRecordType =
+  | "confirmed_incident"
+  | "false_alarm"
+  | "unverified_assessment"
+  | "historical_feedback";
+
 export interface RecalledMemoryDetail {
   memory_id: string;
   incident_id?: string | null;
   text: string;
   entities?: string[];
+  record_type?: MemoryRecordType;
   relevance: MemoryRelevanceTier;
   relevance_reason: string;
   score?: number | null;
@@ -24,6 +31,7 @@ export interface RecalledMemoryDetail {
     keyword?: number | null;
   } | null;
   included_in_analysis: boolean;
+  included_as_incident_evidence?: boolean;
 }
 
 export interface InspectorData {
@@ -37,7 +45,11 @@ export interface InspectorData {
   direct_count?: number;
   indirect_count?: number;
   excluded_count?: number;
+  false_alarm_count?: number;
+  unverified_count?: number;
+  feedback_count?: number;
   supporting_incident_ids?: string[];
+  false_alarm_matches?: RecalledMemoryDetail[];
   recalled_memories?: RecalledMemoryDetail[];
   hindsight_status?: string;
   memory_error?: string | null;
@@ -50,6 +62,7 @@ export interface MemoryImpact {
   score_delta: number;
   baseline_risk_level: RiskLevel;
   baseline_risk_score: number;
+  false_alarm_context_count?: number;
 }
 
 export interface AnalyzeResponse {
@@ -70,11 +83,13 @@ export interface IncidentInput {
   error_log: string;
   diff_summary: string;
   fix: string;
+  record_type?: MemoryRecordType;
 }
 
 export interface IncidentResponse {
   status: string;
   incident_id?: string;
+  record_type?: MemoryRecordType;
   latency_ms: number;
 }
 
