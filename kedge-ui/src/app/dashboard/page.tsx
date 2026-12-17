@@ -2,8 +2,16 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
-import { analyzeDiff, fetchGitHubPR, fetchLocalDiff, fetchMemories, logIncident, seedIncidents } from "@/lib/api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  analyzeDiff,
+  ApiRequestError,
+  fetchGitHubPR,
+  fetchLocalDiff,
+  fetchMemories,
+  logIncident,
+  seedIncidents,
+} from "@/lib/api";
 import { clearStoredSession, getStoredSession, signOutSession, verifyActiveSession } from "@/lib/auth";
 import { computeMemoryImpact } from "@/lib/memoryImpact";
 import { PRESET_DIFFS } from "@/lib/presets";
@@ -62,6 +70,10 @@ export default function KedgeDashboard() {
   const [checkedItems, setCheckedItems] = useState<Record<number, boolean>>({});
   const [feedbackSent, setFeedbackSent] = useState<"confirmed" | "false_alarm" | null>(null);
   const [events, setEvents] = useState<MemoryEvent[]>([]);
+  const [memoryTraceStatus, setMemoryTraceStatus] = useState<
+    "idle" | "ok" | "degraded" | "error" | "mock"
+  >("idle");
+  const analyzingRef = useRef(false);
 
   const resetAuthenticatedState = useCallback(() => {
     setSessionEmail("");
@@ -70,6 +82,7 @@ export default function KedgeDashboard() {
     setWithoutMemory(null);
     setWithMemory(null);
     setEvents([]);
+    setMemoryTraceStatus("idle");
     setDrawerOpen(false);
     setModalOpen(false);
     setErrorMsg(null);
@@ -143,8 +156,11 @@ export default function KedgeDashboard() {
       const data = await fetchMemories(useMock);
       setSeededCount(data.total);
       setLiveMemories(data.memories);
+      setMemoryTraceStatus(useMock ? "mock" : "ok");
     } catch {
-      // Backend might be offline; keep current state
+      if (!useMock) {
+        setMemoryTraceStatus("error");
+      }
     }
   }, [authState, useMock]);
 
@@ -156,10 +172,13 @@ export default function KedgeDashboard() {
         if (!cancelled) {
           setSeededCount(data.total);
           setLiveMemories(data.memories);
+          setMemoryTraceStatus(useMock ? "mock" : "ok");
         }
       })
       .catch(() => {
-        // Backend might be offline; keep current state
+        if (!cancelled && !useMock) {
+          setMemoryTraceStatus("error");
+        }
       });
     return () => {
       cancelled = true;
@@ -189,7 +208,7 @@ export default function KedgeDashboard() {
 
   async function handleFetchPR(e: React.FormEvent) {
     e.preventDefault();
-    if (!prUrl.trim()) return;
+    if (fetchingPr || !prUrl.trim()) return;
     setFetchingPr(true);
     setErrorMsg(null);
     try {
@@ -206,6 +225,7 @@ export default function KedgeDashboard() {
   }
 
   async function handleScanLocal() {
+    if (scanningLocal) return;
     setScanningLocal(true);
     setErrorMsg(null);
     try {
@@ -226,7 +246,8 @@ export default function KedgeDashboard() {
   }
 
   async function handleRunCheck() {
-    if (!diffText.trim()) return;
+    if (analyzingRef.current || !diffText.trim()) return;
+    analyzingRef.current = true;
     setLoading(true);
     setErrorMsg(null);
     setCheckedItems({});
@@ -241,6 +262,14 @@ export default function KedgeDashboard() {
       setWithoutMemory(baseline);
       setWithMemory(remembered);
       setViewMode("memory");
+
+      if (useMock) {
+        setMemoryTraceStatus("mock");
+      } else if (remembered.inspector.hindsight_status === "unavailable") {
+        setMemoryTraceStatus("degraded");
+      } else {
+        setMemoryTraceStatus("ok");
+      }
 
       const relevantCount = remembered.inspector.relevant_count ?? remembered.inspector.memories_matched;
       const excludedCount = remembered.inspector.excluded_count ?? 0;
@@ -260,17 +289,29 @@ export default function KedgeDashboard() {
         ...prev.slice(0, 14),
       ]);
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? `${err.message}. Switch to Mock Mode or check NEXT_PUBLIC_API_URL.`
-          : "Failed to run pre-flight check."
-      );
+      setMemoryTraceStatus("error");
+      if (err instanceof ApiRequestError) {
+        setErrorMsg(err.message);
+      } else if (err instanceof Error) {
+        const isNetworkError = /failed to fetch|networkerror|load failed/i.test(
+          err.message
+        );
+        setErrorMsg(
+          isNetworkError
+            ? `${err.message}. Check backend availability (NEXT_PUBLIC_API_URL) or switch to Mock Mode.`
+            : err.message
+        );
+      } else {
+        setErrorMsg("Failed to run pre-flight check.");
+      }
     } finally {
+      analyzingRef.current = false;
       setLoading(false);
     }
   }
 
   async function handleSeed() {
+    if (seeding) return;
     setSeeding(true);
     setErrorMsg(null);
     try {
@@ -405,11 +446,26 @@ export default function KedgeDashboard() {
               onClick={() => setDrawerOpen(true)}
               className="flex items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50"
             >
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-600" />
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  memoryTraceStatus === "ok"
+                    ? "bg-emerald-600"
+                    : memoryTraceStatus === "error"
+                    ? "bg-red-500"
+                    : memoryTraceStatus === "degraded" ||
+                      memoryTraceStatus === "mock"
+                    ? "bg-amber-500"
+                    : "bg-zinc-400"
+                }`}
+              />
               <span>
                 Memory Trace
                 {withMemory
                   ? ` · ${withMemory.inspector.recall_latency_ms}ms`
+                  : memoryTraceStatus === "error"
+                  ? " · Offline"
+                  : memoryTraceStatus === "mock"
+                  ? " · Mock"
                   : ""}
               </span>
             </button>

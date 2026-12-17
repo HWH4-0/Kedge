@@ -7,7 +7,50 @@ import {
 } from "./types";
 import { SEEDED_INCIDENTS_SUMMARY } from "./presets";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+const API_BASE = (
+  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
+).replace(/\/+$/, "");
+
+export class ApiRequestError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.status = status;
+  }
+}
+
+async function parseJsonResponse<T>(res: Response, fallbackError: string): Promise<T> {
+  if (!res.ok) {
+    let detail = "";
+    try {
+      const body = await res.json();
+      if (body && typeof body === "object") {
+        detail = String(
+          (body as { detail?: unknown; message?: unknown }).detail ??
+            (body as { message?: unknown }).message ??
+            ""
+        ).trim();
+      }
+    } catch {
+      // Non-JSON error body
+    }
+    throw new ApiRequestError(
+      res.status,
+      detail || `${fallbackError} (${res.status})`
+    );
+  }
+
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ApiRequestError(
+      res.status,
+      `${fallbackError}: invalid JSON response from backend`
+    );
+  }
+}
 
 // In-memory store for custom incidents logged during offline/mock mode
 const customMockIncidents: IncidentInput[] = [];
@@ -333,10 +376,7 @@ export async function analyzeDiff(
     body: JSON.stringify({ diff_text: diffText, use_memory: useMemory }),
   });
 
-  if (!res.ok) {
-    throw new Error(`Analyze failed (${res.status})`);
-  }
-  return res.json();
+  return parseJsonResponse<AnalyzeResponse>(res, "Analyze failed");
 }
 
 export async function seedIncidents(useMock: boolean): Promise<SeedResponse> {
@@ -346,10 +386,7 @@ export async function seedIncidents(useMock: boolean): Promise<SeedResponse> {
   }
 
   const res = await fetch(`${API_BASE}/api/seed`, { method: "POST" });
-  if (!res.ok) {
-    throw new Error(`Seed failed (${res.status})`);
-  }
-  return res.json();
+  return parseJsonResponse<SeedResponse>(res, "Seed failed");
 }
 
 export async function logIncident(
@@ -367,10 +404,7 @@ export async function logIncident(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(incident),
   });
-  if (!res.ok) {
-    throw new Error(`Log incident failed (${res.status})`);
-  }
-  return res.json();
+  return parseJsonResponse<IncidentResponse>(res, "Log incident failed");
 }
 
 export async function fetchGitHubPR(
@@ -385,11 +419,10 @@ export async function fetchGitHubPR(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ pr_url: prUrl }),
   });
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    throw new Error(errBody.detail || `Failed to fetch PR (${res.status})`);
-  }
-  return res.json();
+  return parseJsonResponse<{ diff_text: string; title: string }>(
+    res,
+    "Failed to fetch PR"
+  );
 }
 
 export async function fetchMemories(useMock: boolean): Promise<MemoriesResponse> {
@@ -405,10 +438,7 @@ export async function fetchMemories(useMock: boolean): Promise<MemoriesResponse>
     };
   }
   const res = await fetch(`${API_BASE}/api/memories`);
-  if (!res.ok) {
-    throw new Error(`Failed to load memories (${res.status})`);
-  }
-  return res.json();
+  return parseJsonResponse<MemoriesResponse>(res, "Failed to load memories");
 }
 
 export async function parseRawIncident(
@@ -430,10 +460,7 @@ export async function parseRawIncident(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ raw_log: rawLog }),
   });
-  if (!res.ok) {
-    throw new Error(`Auto-extract failed (${res.status})`);
-  }
-  return res.json();
+  return parseJsonResponse<IncidentInput>(res, "Auto-extract failed");
 }
 
 export async function fetchLocalDiff(
@@ -443,9 +470,8 @@ export async function fetchLocalDiff(
     throw new Error("Switch to Live API mode to scan local git diff");
   }
   const res = await fetch(`${API_BASE}/api/local-diff`);
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({}));
-    throw new Error(errBody.detail || `Failed to read local diff (${res.status})`);
-  }
-  return res.json();
+  return parseJsonResponse<{ diff_text: string; source: string }>(
+    res,
+    "Failed to read local diff"
+  );
 }

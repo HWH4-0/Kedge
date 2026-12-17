@@ -14,9 +14,19 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from groq import Groq
+from fastapi.responses import JSONResponse
+from groq import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AuthenticationError,
+    BadRequestError,
+    Groq,
+    PermissionDeniedError,
+    RateLimitError,
+)
 from hindsight_client import Hindsight
 from hindsight_client_api.exceptions import NotFoundException
 from pydantic import BaseModel
@@ -40,8 +50,10 @@ _bank_init_lock = threading.Lock()
 _initialized_banks: set[tuple[str, str]] = set()
 _baseline_cache_lock = threading.Lock()
 _baseline_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
-_baseline_inflight: Dict[Tuple[str, str], threading.Event] = {}
+_baseline_inflight: Dict[Tuple[str, str], Any] = {}
 BASELINE_CACHE_TTL_SECONDS = 60.0
+GROQ_TIMEOUT_SECONDS = 25.0
+MAX_PROMPT_DIFF_CHARS = 12000
 
 _auth_lock = threading.Lock()
 _auth_sessions: Dict[str, Dict[str, Any]] = {}
@@ -49,6 +61,20 @@ _revoked_token_hashes: set[str] = set()
 SESSION_TTL_SECONDS = 86400
 
 app = FastAPI(title="Kedge API", version="0.1.0")
+
+
+@app.middleware("http")
+async def catch_unhandled_exceptions(request: Request, call_next: Callable[..., Any]) -> Any:
+    """Catch unexpected errors inside CORSMiddleware so browsers still receive JSON + CORS headers."""
+    try:
+        return await call_next(request)
+    except Exception:
+        logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error while processing request."},
+        )
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -1038,9 +1064,128 @@ def get_local_repo_diff():
         raise HTTPException(status_code=500, detail=f"Could not read local git diff: {exc}")
 
 
+def _safe_groq_detail(exc: Exception) -> str:
+    msg = re.sub(r"\bgsk_[A-Za-z0-9_-]+\b", "[redacted]", str(exc)).strip()
+    return msg[:300] if msg else exc.__class__.__name__
+
+
+def _parse_json_object(raw_content: str, operation: str) -> Dict[str, Any]:
+    text = (raw_content or "").strip()
+    if not text:
+        raise HTTPException(
+            status_code=502,
+            detail=f"LLM returned an empty response during {operation}.",
+        )
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        match = re.search(r"\{[\s\S]*\}", text)
+        if not match:
+            logger.warning("Malformed JSON from Groq during %s (len=%d)", operation, len(text))
+            raise HTTPException(
+                status_code=502,
+                detail=f"LLM returned invalid JSON during {operation}.",
+            )
+        try:
+            parsed = json.loads(match.group(0))
+        except json.JSONDecodeError as exc:
+            logger.warning("Malformed extracted JSON from Groq during %s: %s", operation, exc)
+            raise HTTPException(
+                status_code=502,
+                detail=f"LLM returned invalid JSON during {operation}.",
+            ) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(
+            status_code=502,
+            detail=f"LLM returned non-object JSON during {operation}.",
+        )
+    return parsed
+
+
+def _call_groq_json(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    operation: str,
+    temperature: float = 0.0,
+) -> Dict[str, Any]:
+    """Call Groq chat completions and translate provider/JSON failures into structured HTTPExceptions."""
+    groq = get_groq()
+    kwargs: Dict[str, Any] = {
+        "model": GROQ_MODEL,
+        "temperature": temperature,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "timeout": GROQ_TIMEOUT_SECONDS,
+    }
+    try:
+        completion = groq.chat.completions.create(**kwargs)
+    except BadRequestError as exc:
+        if "json_validate_failed" in str(exc).lower():
+            logger.warning("Groq json_validate_failed during %s, retrying without response_format", operation)
+            kwargs.pop("response_format", None)
+            try:
+                completion = groq.chat.completions.create(**kwargs)
+            except Exception as retry_exc:
+                _raise_groq_http_error(retry_exc, operation)
+        else:
+            _raise_groq_http_error(exc, operation)
+    except Exception as exc:
+        _raise_groq_http_error(exc, operation)
+
+    choices = getattr(completion, "choices", None) or []
+    content = getattr(getattr(choices[0], "message", None), "content", "") if choices else ""
+    return _parse_json_object(content or "", operation)
+
+
+def _raise_groq_http_error(exc: Exception, operation: str) -> None:
+    """Map Groq SDK failures into explicit HTTP errors without leaking credentials."""
+    if isinstance(exc, HTTPException):
+        raise exc
+    if isinstance(exc, (AuthenticationError, PermissionDeniedError)):
+        logger.error("Groq auth/permission failure during %s: %s", operation, _safe_groq_detail(exc))
+        raise HTTPException(
+            status_code=502,
+            detail=f"Groq API authentication failed during {operation}. Check GROQ_API_KEY configuration.",
+        ) from exc
+    if isinstance(exc, RateLimitError):
+        logger.warning("Groq rate limit/quota hit during %s: %s", operation, _safe_groq_detail(exc))
+        raise HTTPException(
+            status_code=429,
+            detail=f"Groq API rate limit or quota exceeded during {operation}. Please retry shortly or verify GROQ_API_KEY limits.",
+        ) from exc
+    if isinstance(exc, APITimeoutError):
+        logger.warning("Groq timeout during %s: %s", operation, _safe_groq_detail(exc))
+        raise HTTPException(
+            status_code=504,
+            detail=f"LLM analysis timed out during {operation}. Please try again.",
+        ) from exc
+    if isinstance(exc, BadRequestError):
+        logger.warning("Groq rejected request during %s: %s", operation, _safe_groq_detail(exc))
+        raise HTTPException(
+            status_code=400,
+            detail=f"LLM rejected {operation} request: {_safe_groq_detail(exc)}",
+        ) from exc
+    if isinstance(exc, (APIConnectionError, APIStatusError)):
+        logger.error("Groq API error during %s: %s", operation, _safe_groq_detail(exc))
+        raise HTTPException(
+            status_code=502,
+            detail=f"LLM service error during {operation}: {_safe_groq_detail(exc)}",
+        ) from exc
+    logger.exception("Unexpected LLM error during %s", operation)
+    raise HTTPException(
+        status_code=502,
+        detail=f"LLM analysis failed during {operation}: {_safe_groq_detail(exc)}",
+    ) from exc
+
+
 @app.post("/api/parse-incident")
 def parse_incident_log(payload: ParseIncidentRequest):
-    groq = get_groq()
+    if not payload.raw_log or not payload.raw_log.strip():
+        raise HTTPException(status_code=400, detail="raw_log must not be empty.")
     system_prompt = (
         "Extract a structured production incident from the raw error log or stack trace. "
         "Return ONLY valid JSON with keys: "
@@ -1048,16 +1193,12 @@ def parse_incident_log(payload: ParseIncidentRequest):
         '"diff_summary": "likely code/config change that caused it", '
         '"fix": "actionable pre-flight fix or checklist item"}'
     )
-    completion = groq.chat.completions.create(
-        model=GROQ_MODEL,
+    parsed = _call_groq_json(
+        system_prompt,
+        payload.raw_log[:4000],
+        operation="incident log extraction",
         temperature=0.1,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": payload.raw_log[:4000]},
-        ],
     )
-    parsed = json.loads(completion.choices[0].message.content or "{}")
     return {
         "title": parsed.get("title", "Production Incident"),
         "error_log": parsed.get("error_log", payload.raw_log[:200]),
@@ -1193,11 +1334,18 @@ def _normalize_verdict(parsed: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+class _InflightBaseline:
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: Optional[Dict[str, Any]] = None
+        self.error: Optional[Exception] = None
+
+
 def run_stateless_assessment(diff_text: str) -> Dict[str, Any]:
     """Run the deterministic baseline PR assessment with singleflight sharing for concurrent requests."""
     diff_hash = hashlib.sha256(diff_text.encode("utf-8", errors="ignore")).hexdigest()
     cache_key = (GROQ_MODEL, diff_hash)
-    inflight_event: Optional[threading.Event] = None
+    inflight: Optional[_InflightBaseline] = None
     is_leader = False
 
     while True:
@@ -1206,17 +1354,22 @@ def run_stateless_assessment(diff_text: str) -> Dict[str, Any]:
             cached = _baseline_cache.get(cache_key)
             if cached and (now - cached[0]) < BASELINE_CACHE_TTL_SECONDS:
                 return json.loads(json.dumps(cached[1]))
-            existing_event = _baseline_inflight.get(cache_key)
-            if existing_event is None:
-                inflight_event = threading.Event()
-                _baseline_inflight[cache_key] = inflight_event
+            existing_inflight = _baseline_inflight.get(cache_key)
+            if existing_inflight is None:
+                inflight = _InflightBaseline()
+                _baseline_inflight[cache_key] = inflight
                 is_leader = True
                 break
-        existing_event.wait(timeout=30.0)
-        with _baseline_cache_lock:
-            cached = _baseline_cache.get(cache_key)
-            if cached and (time.monotonic() - cached[0]) < BASELINE_CACHE_TTL_SECONDS:
-                return json.loads(json.dumps(cached[1]))
+        completed = existing_inflight.event.wait(timeout=GROQ_TIMEOUT_SECONDS + 5.0)
+        if not completed:
+            raise HTTPException(
+                status_code=504,
+                detail="Stateless risk analysis timed out waiting for concurrent baseline.",
+            )
+        if existing_inflight.error is not None:
+            raise existing_inflight.error
+        if existing_inflight.result is not None:
+            return json.loads(json.dumps(existing_inflight.result))
 
     try:
         system_prompt = (
@@ -1234,19 +1387,13 @@ def run_stateless_assessment(diff_text: str) -> Dict[str, Any]:
             f"{BASE_SCORING_RUBRIC}"
             "Evaluate ONLY the diff itself. Set cited_incidents to [] and keep blast_radius empty for low-risk code/test changes."
         )
-        user_prompt = f"PR Diff:\n```\n{diff_text}\n```"
-
-        groq = get_groq()
-        completion = groq.chat.completions.create(
-            model=GROQ_MODEL,
+        user_prompt = f"PR Diff:\n```\n{diff_text[:MAX_PROMPT_DIFF_CHARS]}\n```"
+        parsed = _call_groq_json(
+            system_prompt,
+            user_prompt,
+            operation="stateless risk analysis",
             temperature=0.0,
-            response_format={"type": "json_object"},
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
         )
-        parsed = json.loads(completion.choices[0].message.content or "{}")
         verdict = _normalize_verdict(parsed)
         verdict["cited_incidents"] = []
         if verdict["risk_level"] == "LOW":
@@ -1257,12 +1404,18 @@ def run_stateless_assessment(diff_text: str) -> Dict[str, Any]:
                 _baseline_cache.clear()
             _baseline_cache[cache_key] = (time.monotonic(), json.loads(json.dumps(verdict)))
 
+        if inflight is not None:
+            inflight.result = json.loads(json.dumps(verdict))
         return verdict
+    except Exception as exc:
+        if inflight is not None:
+            inflight.error = exc
+        raise
     finally:
-        if is_leader and inflight_event is not None:
+        if is_leader and inflight is not None:
             with _baseline_cache_lock:
                 _baseline_inflight.pop(cache_key, None)
-            inflight_event.set()
+            inflight.event.set()
 
 
 def run_memory_grounded_assessment(
@@ -1298,7 +1451,7 @@ def run_memory_grounded_assessment(
         "4. Clearly explain any score difference from the baseline using the matched incident evidence."
     )
     user_prompt = (
-        f"PR Diff:\n```\n{diff_text}\n```\n\n"
+        f"PR Diff:\n```\n{diff_text[:MAX_PROMPT_DIFF_CHARS]}\n```\n\n"
         f"Stateless Baseline Assessment:\n"
         f"- Risk: {baseline['risk_level']} ({baseline['risk_score']}/100)\n"
         f"- Headline: {baseline['headline']}\n"
@@ -1307,17 +1460,12 @@ def run_memory_grounded_assessment(
         f"Hindsight Reflect Pattern Synthesis:\n{pattern_insight or 'N/A'}"
     )
 
-    groq = get_groq()
-    completion = groq.chat.completions.create(
-        model=GROQ_MODEL,
+    parsed = _call_groq_json(
+        system_prompt,
+        user_prompt,
+        operation="memory-grounded risk analysis",
         temperature=0.0,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
     )
-    parsed = json.loads(completion.choices[0].message.content or "{}")
     verdict = _normalize_verdict(parsed)
     verdict["cited_incidents"] = ground_cited_incidents(
         verdict.get("cited_incidents", []), supporting_memories
@@ -1327,6 +1475,8 @@ def run_memory_grounded_assessment(
 
 @app.post("/api/analyze")
 def analyze_diff(payload: AnalyzeRequest):
+    if not payload.diff_text or not payload.diff_text.strip():
+        raise HTTPException(status_code=400, detail="Diff text cannot be empty.")
     ctx = extract_diff_context(payload.diff_text)
     signals = ctx["signals"]
     baseline = run_stateless_assessment(payload.diff_text)
