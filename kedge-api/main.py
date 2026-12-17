@@ -1,10 +1,12 @@
 import ast
 import json
+import logging
 import os
 import re
 import subprocess
+import threading
 import time
-from typing import List
+from typing import Callable, List, Optional, TypeVar
 
 import httpx
 from dotenv import load_dotenv
@@ -12,17 +14,26 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from groq import Groq
 from hindsight_client import Hindsight
+from hindsight_client_api.exceptions import NotFoundException
 from pydantic import BaseModel
 
 from seed_data import SEED_INCIDENTS, format_incident_memory
 
 load_dotenv()
 
-HINDSIGHT_API_KEY = os.getenv("HINDSIGHT_API_KEY", "")
-HINDSIGHT_BASE_URL = os.getenv("HINDSIGHT_BASE_URL", "https://api.hindsight.ai")
-HINDSIGHT_BANK_ID = os.getenv("HINDSIGHT_BANK_ID", "prod-core")
+logger = logging.getLogger("kedge.hindsight")
+
+HINDSIGHT_API_KEY = os.getenv("HINDSIGHT_API_KEY", "").strip()
+HINDSIGHT_BASE_URL = (
+    os.getenv("HINDSIGHT_BASE_URL") or "https://api.hindsight.vectorize.io"
+).strip().rstrip("/")
+HINDSIGHT_BANK_ID = (os.getenv("HINDSIGHT_BANK_ID") or "prod-core").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+
+T = TypeVar("T")
+_bank_init_lock = threading.Lock()
+_initialized_banks: set[tuple[str, str]] = set()
 
 app = FastAPI(title="Kedge API", version="0.1.0")
 
@@ -36,9 +47,132 @@ app.add_middleware(
 
 
 def get_hindsight() -> Hindsight:
+    """Create a configured Hindsight client using environment credentials."""
     if not HINDSIGHT_API_KEY:
         raise HTTPException(status_code=500, detail="HINDSIGHT_API_KEY not configured")
     return Hindsight(base_url=HINDSIGHT_BASE_URL, api_key=HINDSIGHT_API_KEY)
+
+
+def _extract_hindsight_status(exc: Exception) -> Optional[int]:
+    status = getattr(exc, "status", None)
+    return status if isinstance(status, int) else None
+
+
+def _extract_hindsight_detail(exc: Exception) -> str:
+    body = getattr(exc, "body", None)
+    if isinstance(body, str) and body.strip():
+        try:
+            parsed = json.loads(body)
+            if isinstance(parsed, dict) and parsed.get("detail"):
+                return str(parsed["detail"])
+        except Exception:
+            pass
+        return body.strip()
+    message = getattr(exc, "message", None)
+    if isinstance(message, str) and message.strip():
+        return message.strip()
+    return str(exc)
+
+
+def _is_bank_not_found_error(exc: Exception) -> bool:
+    """Return True when Hindsight reports a missing memory bank (HTTP 404)."""
+    status = _extract_hindsight_status(exc)
+    if not isinstance(exc, NotFoundException) and status != 404:
+        return False
+    detail_text = f"{_extract_hindsight_detail(exc)} {exc}".lower()
+    if "bank" in detail_text and "not found" in detail_text:
+        return True
+    return isinstance(exc, NotFoundException) and not getattr(exc, "body", None)
+
+
+def _raise_hindsight_http_error(exc: Exception, operation: str) -> None:
+    """Translate Hindsight SDK/HTTP failures into explicit HTTP errors without hiding them."""
+    if isinstance(exc, HTTPException):
+        raise exc
+    status = _extract_hindsight_status(exc)
+    detail = _extract_hindsight_detail(exc)
+    if status == 401:
+        raise HTTPException(
+            status_code=401,
+            detail=f"Hindsight authentication failed during {operation}: {detail}",
+        ) from exc
+    if status == 403:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Hindsight access forbidden during {operation} for bank '{HINDSIGHT_BANK_ID}': {detail}",
+        ) from exc
+    if status == 404:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Hindsight resource not found during {operation} (bank '{HINDSIGHT_BANK_ID}'): {detail}",
+        ) from exc
+    if status == 400:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Hindsight rejected {operation} request: {detail}",
+        ) from exc
+    raise HTTPException(
+        status_code=502,
+        detail=f"Hindsight {operation} failed: {detail}",
+    ) from exc
+
+
+def ensure_hindsight_bank(
+    client: Hindsight,
+    bank_id: str = HINDSIGHT_BANK_ID,
+    *,
+    force: bool = False,
+) -> None:
+    """Idempotently verify or create the Hindsight memory bank without clobbering existing config."""
+    base_url = getattr(client, "_base_url", HINDSIGHT_BASE_URL)
+    cache_key = (base_url, bank_id)
+
+    if not force:
+        with _bank_init_lock:
+            if cache_key in _initialized_banks:
+                return
+
+    with _bank_init_lock:
+        if not force and cache_key in _initialized_banks:
+            return
+
+        if not force and hasattr(client, "get_bank_config"):
+            try:
+                client.get_bank_config(bank_id=bank_id)
+                _initialized_banks.add(cache_key)
+                return
+            except Exception as exc:
+                if not _is_bank_not_found_error(exc):
+                    _raise_hindsight_http_error(exc, "bank lookup")
+
+        try:
+            client.create_bank(bank_id=bank_id)
+            _initialized_banks.add(cache_key)
+        except Exception as exc:
+            _raise_hindsight_http_error(exc, "bank initialization")
+
+
+def _run_hindsight_op(
+    client: Hindsight,
+    op: Callable[[], T],
+    operation: str,
+    bank_id: str = HINDSIGHT_BANK_ID,
+) -> T:
+    """Run a Hindsight operation, ensuring the bank exists and retrying once if missing."""
+    ensure_hindsight_bank(client, bank_id=bank_id)
+    try:
+        return op()
+    except Exception as exc:
+        if _is_bank_not_found_error(exc):
+            base_url = getattr(client, "_base_url", HINDSIGHT_BASE_URL)
+            with _bank_init_lock:
+                _initialized_banks.discard((base_url, bank_id))
+            ensure_hindsight_bank(client, bank_id=bank_id, force=True)
+            try:
+                return op()
+            except Exception as retry_exc:
+                _raise_hindsight_http_error(retry_exc, operation)
+        _raise_hindsight_http_error(exc, operation)
 
 
 def get_groq() -> Groq:
@@ -129,12 +263,24 @@ def health():
 @app.get("/api/memories")
 def list_retained_memories():
     client = get_hindsight()
-    res = client.list_memories(bank_id=HINDSIGHT_BANK_ID, limit=15)
+    try:
+        res = _run_hindsight_op(
+            client,
+            lambda: client.list_memories(bank_id=HINDSIGHT_BANK_ID, limit=15),
+            operation="list_memories",
+        )
+    finally:
+        if hasattr(client, "close"):
+            client.close()
+
     items = []
     for m in getattr(res, "items", []) or []:
         raw_entities = getattr(m, "entities", "") or ""
-        entities = [e.strip() for e in raw_entities.split(",") if e.strip()][:4]
-        raw_date = str(getattr(m, "var_date", "") or "")
+        if isinstance(raw_entities, list):
+            entities = [str(e).strip() for e in raw_entities if str(e).strip()][:4]
+        else:
+            entities = [e.strip() for e in str(raw_entities).split(",") if e.strip()][:4]
+        raw_date = str(getattr(m, "var_date", "") or getattr(m, "date", "") or "")
         items.append(
             {
                 "id": str(getattr(m, "id", "")),
@@ -149,28 +295,48 @@ def list_retained_memories():
 @app.post("/api/seed")
 def seed_incidents():
     client = get_hindsight()
-    for inc in SEED_INCIDENTS:
-        client.retain(bank_id=HINDSIGHT_BANK_ID, content=format_incident_memory(inc))
+    try:
+        ensure_hindsight_bank(client)
+        for inc in SEED_INCIDENTS:
+            _run_hindsight_op(
+                client,
+                lambda inc=inc: client.retain(
+                    bank_id=HINDSIGHT_BANK_ID,
+                    content=format_incident_memory(inc),
+                ),
+                operation="retain",
+            )
+    finally:
+        if hasattr(client, "close"):
+            client.close()
     return {"seeded": len(SEED_INCIDENTS)}
 
 
 @app.post("/api/incidents")
 def log_incident(payload: IncidentRequest):
     client = get_hindsight()
-    t0 = time.perf_counter()
-    memory_text = format_incident_memory(
-        {
-            "id": f"inc-{int(time.time())}",
-            "date": "Just now",
-            "title": payload.title,
-            "error_log": payload.error_log,
-            "diff_summary": payload.diff_summary,
-            "fix": payload.fix,
-        }
-    )
-    client.retain(bank_id=HINDSIGHT_BANK_ID, content=memory_text)
-    latency_ms = int((time.perf_counter() - t0) * 1000)
-    return {"status": "retained", "latency_ms": latency_ms}
+    try:
+        t0 = time.perf_counter()
+        memory_text = format_incident_memory(
+            {
+                "id": f"inc-{int(time.time())}",
+                "date": "Just now",
+                "title": payload.title,
+                "error_log": payload.error_log,
+                "diff_summary": payload.diff_summary,
+                "fix": payload.fix,
+            }
+        )
+        _run_hindsight_op(
+            client,
+            lambda: client.retain(bank_id=HINDSIGHT_BANK_ID, content=memory_text),
+            operation="retain",
+        )
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return {"status": "retained", "latency_ms": latency_ms}
+    finally:
+        if hasattr(client, "close"):
+            client.close()
 
 
 @app.get("/api/local-diff")
@@ -254,32 +420,50 @@ def analyze_diff(payload: AnalyzeRequest):
 
     if payload.use_memory:
         hindsight = get_hindsight()
-        query = (
-            f"Past production incidents, outages, or broken deployments involving: "
-            f"{', '.join(signals)}. Diff snippet:\n{payload.diff_text[:600]}"
-        )
-        t0 = time.perf_counter()
-        result = hindsight.recall(bank_id=HINDSIGHT_BANK_ID, query=query)
-        recall_latency_ms = int((time.perf_counter() - t0) * 1000)
-        raw_memories = [m.text for m in getattr(result, "results", []) if getattr(m, "text", None)][:5]
-
         try:
-            t1 = time.perf_counter()
-            reflect_res = hindsight.reflect(
-                bank_id=HINDSIGHT_BANK_ID,
-                query=(
-                    f"In at most 2 concise plain-text sentences (no markdown headers, no bullets, no asterisks), "
-                    f"summarize recurring failure patterns and blast radius for signals: {', '.join(signals)}"
-                ),
-                budget="low",
+            query = (
+                f"Past production incidents, outages, or broken deployments involving: "
+                f"{', '.join(signals)}. Diff snippet:\n{payload.diff_text[:600]}"
             )
-            reflect_latency_ms = int((time.perf_counter() - t1) * 1000)
-            raw_reflect = getattr(reflect_res, "text", "") or ""
-            cleaned = re.sub(r"[#*`]+", "", raw_reflect)
-            cleaned = re.sub(r"\s+", " ", cleaned).strip()
-            pattern_insight = cleaned[:420]
-        except Exception:
-            pattern_insight = ""
+            t0 = time.perf_counter()
+            result = _run_hindsight_op(
+                hindsight,
+                lambda: hindsight.recall(bank_id=HINDSIGHT_BANK_ID, query=query),
+                operation="recall",
+            )
+            recall_latency_ms = int((time.perf_counter() - t0) * 1000)
+            raw_memories = [m.text for m in getattr(result, "results", []) if getattr(m, "text", None)][:5]
+
+            try:
+                t1 = time.perf_counter()
+                reflect_res = _run_hindsight_op(
+                    hindsight,
+                    lambda: hindsight.reflect(
+                        bank_id=HINDSIGHT_BANK_ID,
+                        query=(
+                            f"In at most 2 concise plain-text sentences (no markdown headers, no bullets, no asterisks), "
+                            f"summarize recurring failure patterns and blast radius for signals: {', '.join(signals)}"
+                        ),
+                        budget="low",
+                    ),
+                    operation="reflect",
+                )
+                reflect_latency_ms = int((time.perf_counter() - t1) * 1000)
+                raw_reflect = getattr(reflect_res, "text", "") or ""
+                cleaned = re.sub(r"[#*`]+", "", raw_reflect)
+                cleaned = re.sub(r"\s+", " ", cleaned).strip()
+                pattern_insight = cleaned[:420]
+            except HTTPException as exc:
+                if exc.status_code in (401, 403):
+                    raise
+                logger.warning("Hindsight reflect unavailable: %s", exc.detail)
+                pattern_insight = ""
+            except Exception as exc:
+                logger.warning("Hindsight reflect unavailable: %s", exc)
+                pattern_insight = ""
+        finally:
+            if hasattr(hindsight, "close"):
+                hindsight.close()
 
     memory_block = (
         "\n".join(f"- {m}" for m in raw_memories)
