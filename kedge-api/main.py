@@ -320,7 +320,7 @@ FAILURE_DOMAINS: Dict[str, Tuple[str, str, str]] = {
         "unbounded outbound HTTP timeouts",
     ),
     "cache_oom": (
-        r"(?:\bredis\b|\bmaxmemory\b|\bcache\.set\b|\bex\s*=|\bttl\b)",
+        r"(?:\bredis\b|\bmaxmemory\b|\bcache\.set\b|\bex\s*=\s*\d+|\bcache[_-]?ttl\b)",
         r"(?:\bRedis\b|OutOfMemoryError|\bmaxmemory\b|\bTTL\b|cache\.set)",
         "Redis / cache memory exhaustion without TTL",
     ),
@@ -559,6 +559,25 @@ def classify_memory_relevance(item: Any, ctx: Dict[str, Any]) -> Dict[str, Any]:
     reranker_score = score_breakdown.get("reranker") if score_breakdown else None
 
     search_surface = f"{text}\n{' '.join(entities_list)}".lower()
+
+    # Do not treat false-alarm downrank feedback notes as historical production incidents
+    is_false_alarm_note = (
+        "false alarm" in search_surface
+        or "downrank this pattern" in search_surface
+        or "downrank the pattern" in search_surface
+    )
+    if is_false_alarm_note:
+        return {
+            "memory_id": memory_id,
+            "incident_id": incident_id,
+            "text": text,
+            "entities": entities_list[:5],
+            "relevance": "unrelated",
+            "relevance_reason": "Excluded: false-alarm feedback note (not a historical failure incident)",
+            "score": score,
+            "scores": score_breakdown,
+            "included_in_analysis": False,
+        }
 
     matched_strong = [a for a in ctx["strong_anchors"] if _token_in_text(a, search_surface)]
     matched_secondary = [a for a in ctx["secondary_anchors"] if _token_in_text(a, search_surface)]

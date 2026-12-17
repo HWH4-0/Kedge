@@ -259,6 +259,8 @@ def test_webhook_auth_pr_recalls_direct_env_incident(monkeypatch):
 
 
 def test_zoho_dns_pr_recalls_spf_incident(monkeypatch):
+    ctx = main.extract_diff_context(ZOHO_DNS_DIFF)
+    assert "cache_oom" not in ctx["domains"]
     candidates = [
         make_recall_item(
             "uuid-dns",
@@ -266,6 +268,12 @@ def test_zoho_dns_pr_recalls_spf_incident(monkeypatch):
             "Diff: Replaced root TXT record in infra/dns.tf with Mailgun SPF only",
             entities=["infra/dns.tf", "TXT", "zoho.com"],
             scores={"final": 0.88, "reranker": 0.92, "semantic": 0.82, "keyword": 0.85},
+        ),
+        make_recall_item(
+            "uuid-redis",
+            "[Incident inc-08 | 29 days ago] Redis OOM Crash From Unbounded Cache Keys | Fix: Set explicit ex=3600 TTL",
+            entities=["Redis", "TTL"],
+            scores={"final": 0.25, "reranker": 0.05, "semantic": 0.15, "keyword": None},
         ),
     ]
     fake_hs = FakeHindsight(recall_results=candidates)
@@ -722,3 +730,40 @@ def test_score_consistency_uses_shared_rubric_and_zero_temperature(monkeypatch):
     assert r1["risk_level"] == r2["risk_level"] == "LOW"
     assert captured_kwargs[0]["temperature"] == 0.0
     assert "LOW (0-25)" in captured_kwargs[0]["messages"][0]["content"]
+
+
+def test_false_alarm_feedback_note_excluded_from_outage_evidence(monkeypatch):
+    candidates = [
+        make_recall_item(
+            "uuid-fa",
+            "Incident inc-1797535346 | False Alarm Note: Adding bytearray and memoryview support to fastapi/encoders.py. "
+            "Fix: Downrank this pattern for similar diffs.",
+            entities=["fastapi/encoders.py", "bytearray"],
+            scores={"final": 0.91, "reranker": 0.93, "semantic": 0.89, "keyword": 0.9},
+        )
+    ]
+    fake_hs = FakeHindsight(recall_results=candidates)
+    fake_groq = RecordingGroq(
+        {
+            "risk_level": "LOW",
+            "risk_score": 12,
+            "headline": "Adding bytearray and memoryview support is low risk",
+            "explanation": "Additive encoder change with unit tests.",
+            "blast_radius": [],
+            "checklist": ["Run encoder tests"],
+            "cited_incidents": [],
+        }
+    )
+    monkeypatch.setattr(main, "get_hindsight", lambda: fake_hs)
+    monkeypatch.setattr(main, "get_groq", lambda: fake_groq)
+
+    client = TestClient(main.app)
+    res = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": True})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["inspector"]["relevant_count"] == 0
+    assert data["inspector"]["excluded_count"] == 1
+    assert "false-alarm" in data["inspector"]["recalled_memories"][0]["relevance_reason"].lower()
+    assert data["cited_incidents"] == []
+    assert data["memory_impact"]["has_impact"] is False
+    assert data["memory_impact"]["impact_label"] == "No impact"
