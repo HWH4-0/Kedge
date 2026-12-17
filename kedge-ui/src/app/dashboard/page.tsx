@@ -158,15 +158,20 @@ export default function KedgeDashboard() {
       setWithMemory(remembered);
       setViewMode("memory");
 
+      const relevantCount = remembered.inspector.relevant_count ?? remembered.inspector.memories_matched;
+      const excludedCount = remembered.inspector.excluded_count ?? 0;
+      const signalSummary = remembered.inspector.signals_extracted.join(", ") || "diff_scan";
       setEvents((prev) => [
         {
           id: `ev-${Date.now()}`,
           timestamp: nowLabel(),
           operation: "RECALL",
           query_or_title:
-            remembered.inspector.signals_extracted.join(", ") || "diff_scan",
+            excludedCount > 0
+              ? `${signalSummary} (${relevantCount} relevant, ${excludedCount} excluded)`
+              : signalSummary,
           latency_ms: remembered.inspector.recall_latency_ms,
-          matched_count: remembered.inspector.memories_matched,
+          matched_count: relevantCount,
         },
         ...prev.slice(0, 14),
       ]);
@@ -523,23 +528,52 @@ export default function KedgeDashboard() {
             </div>
           ) : (
             <div className="space-y-4">
-              {withoutMemory && withMemory && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2 text-xs">
-                  <span className="text-zinc-600">
-                    Stateless LLM:{" "}
-                    <span className="font-mono font-medium text-zinc-800">
-                      {withoutMemory.risk_level} ({withoutMemory.risk_score}/100)
-                    </span>
-                  </span>
-                  <span className="font-medium text-orange-700">
-                    Kedge + Hindsight:{" "}
-                    <span className="font-mono font-semibold">
-                      {withMemory.risk_level} ({withMemory.risk_score}/100)
-                    </span>{" "}
-                    · {withMemory.inspector.memories_matched} memories recalled
-                  </span>
-                </div>
-              )}
+              {withoutMemory && withMemory && (() => {
+                const retrievedCount =
+                  withMemory.inspector.total_retrieved ?? withMemory.inspector.memories_matched;
+                const relevantCount =
+                  withMemory.inspector.relevant_count ?? withMemory.inspector.memories_matched;
+                const excludedCount = withMemory.inspector.excluded_count ?? 0;
+                const supportingIds = withMemory.inspector.supporting_incident_ids ?? [];
+                const scoreDelta = withMemory.risk_score - withoutMemory.risk_score;
+                const memoryChangedAssessment =
+                  withMemory.risk_level !== withoutMemory.risk_level ||
+                  Math.abs(scoreDelta) >= 5 ||
+                  withMemory.cited_incidents.length > 0;
+
+                return (
+                  <div className="rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 space-y-1.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-zinc-600">
+                        Stateless LLM:{" "}
+                        <span className="font-mono font-medium text-zinc-800">
+                          {withoutMemory.risk_level} ({withoutMemory.risk_score}/100)
+                        </span>
+                      </span>
+                      <span className="font-medium text-orange-700">
+                        Kedge + Hindsight:{" "}
+                        <span className="font-mono font-semibold">
+                          {withMemory.risk_level} ({withMemory.risk_score}/100)
+                        </span>{" "}
+                        · {relevantCount} relevant of {retrievedCount} retrieved
+                        {excludedCount > 0 ? ` (${excludedCount} unrelated excluded)` : ""}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
+                      <span>
+                        {memoryChangedAssessment
+                          ? `Memory impact: Changed assessment (${scoreDelta >= 0 ? `+${scoreDelta}` : scoreDelta} pts${withMemory.risk_level !== withoutMemory.risk_level ? `, ${withoutMemory.risk_level} → ${withMemory.risk_level}` : ""})`
+                          : "Memory impact: Risk unchanged (no relevant historical incident altered the verdict)"}
+                      </span>
+                      {supportingIds.length > 0 && (
+                        <span className="font-mono text-zinc-700">
+                          Supporting IDs: {supportingIds.join(", ")}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="space-y-1.5">
                 <h2 className="text-base font-semibold tracking-tight text-zinc-900">
@@ -719,6 +753,11 @@ export default function KedgeDashboard() {
         liveMemories={liveMemories}
         activeSignals={withMemory?.inspector.signals_extracted || []}
         rawMemories={withMemory?.inspector.raw_memories || []}
+        recalledMemories={withMemory?.inspector.recalled_memories || []}
+        totalRetrieved={withMemory?.inspector.total_retrieved}
+        relevantCount={withMemory?.inspector.relevant_count}
+        excludedCount={withMemory?.inspector.excluded_count}
+        supportingIncidentIds={withMemory?.inspector.supporting_incident_ids || []}
         recallLatencyMs={
           withMemory ? withMemory.inspector.recall_latency_ms : null
         }

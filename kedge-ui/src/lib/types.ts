@@ -7,12 +7,38 @@ export interface CitedIncident {
   match_reason: string;
 }
 
+export type MemoryRelevanceTier = "direct" | "indirect" | "unrelated";
+
+export interface RecalledMemoryDetail {
+  memory_id: string;
+  incident_id?: string | null;
+  text: string;
+  entities?: string[];
+  relevance: MemoryRelevanceTier;
+  relevance_reason: string;
+  score?: number | null;
+  scores?: {
+    final?: number | null;
+    reranker?: number | null;
+    semantic?: number | null;
+    keyword?: number | null;
+  } | null;
+  included_in_analysis: boolean;
+}
+
 export interface InspectorData {
   signals_extracted: string[];
   recall_latency_ms: number;
   reflect_latency_ms?: number;
   memories_matched: number;
   raw_memories: string[];
+  total_retrieved?: number;
+  relevant_count?: number;
+  direct_count?: number;
+  indirect_count?: number;
+  excluded_count?: number;
+  supporting_incident_ids?: string[];
+  recalled_memories?: RecalledMemoryDetail[];
 }
 
 export interface AnalyzeResponse {
@@ -36,6 +62,7 @@ export interface IncidentInput {
 
 export interface IncidentResponse {
   status: string;
+  incident_id?: string;
   latency_ms: number;
 }
 

@@ -56,6 +56,13 @@ function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
         recall_latency_ms: 0,
         memories_matched: 0,
         raw_memories: [],
+        total_retrieved: 0,
+        relevant_count: 0,
+        direct_count: 0,
+        indirect_count: 0,
+        excluded_count: 0,
+        supporting_incident_ids: [],
+        recalled_memories: [],
       },
     };
   }
@@ -93,6 +100,23 @@ function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
           raw_memories: [
             `[LIVE RETAIN] ${inc.title} | Error: ${inc.error_log} | Fix: ${inc.fix}`,
           ],
+          total_retrieved: 1,
+          relevant_count: 1,
+          direct_count: 1,
+          indirect_count: 0,
+          excluded_count: 0,
+          supporting_incident_ids: [`inc-live-${i + 1}`],
+          recalled_memories: [
+            {
+              memory_id: `inc-live-${i + 1}`,
+              incident_id: `inc-live-${i + 1}`,
+              text: `[LIVE RETAIN] ${inc.title} | Error: ${inc.error_log} | Fix: ${inc.fix}`,
+              relevance: "direct",
+              relevance_reason: `Matched live memory signal: ${hit}`,
+              score: null,
+              included_in_analysis: true,
+            },
+          ],
         },
       };
     }
@@ -129,6 +153,32 @@ function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
           "[inc-01 · 14d ago] KeyError: 'WEBHOOK_SECRET' crashed gunicorn workers on Render deploy. Fix: sync Render env group & guard os.environ.",
           "[inc-05 · 42d ago] auth.py deployment checklist requires staging webhook replay before prod.",
         ],
+        total_retrieved: 2,
+        relevant_count: 2,
+        direct_count: 1,
+        indirect_count: 1,
+        excluded_count: 0,
+        supporting_incident_ids: ["inc-01", "inc-05"],
+        recalled_memories: [
+          {
+            memory_id: "inc-01",
+            incident_id: "inc-01",
+            text: "[inc-01 · 14d ago] KeyError: 'WEBHOOK_SECRET' crashed gunicorn workers on Render deploy. Fix: sync Render env group & guard os.environ.",
+            relevance: "direct",
+            relevance_reason: "Matched anchors: auth.py, WEBHOOK_SECRET; shared failure domain: missing or unvalidated environment secrets",
+            score: null,
+            included_in_analysis: true,
+          },
+          {
+            memory_id: "inc-05",
+            incident_id: "inc-05",
+            text: "[inc-05 · 42d ago] auth.py deployment checklist requires staging webhook replay before prod.",
+            relevance: "indirect",
+            relevance_reason: "Matched anchor: auth.py",
+            score: null,
+            included_in_analysis: true,
+          },
+        ],
       },
     };
   }
@@ -158,6 +208,23 @@ function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
         memories_matched: 1,
         raw_memories: [
           "[inc-02 · 21d ago] Replacing root TXT record removed include:zoho.com. RFC 7208 allows only one SPF TXT record per domain.",
+        ],
+        total_retrieved: 1,
+        relevant_count: 1,
+        direct_count: 1,
+        indirect_count: 0,
+        excluded_count: 0,
+        supporting_incident_ids: ["inc-02"],
+        recalled_memories: [
+          {
+            memory_id: "inc-02",
+            incident_id: "inc-02",
+            text: "[inc-02 · 21d ago] Replacing root TXT record removed include:zoho.com. RFC 7208 allows only one SPF TXT record per domain.",
+            relevance: "direct",
+            relevance_reason: "Matched anchors: dns.tf, TXT, zoho; shared failure domain: DNS / SPF TXT record configuration",
+            score: null,
+            included_in_analysis: true,
+          },
         ],
       },
     };
@@ -189,6 +256,23 @@ function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
         raw_memories: [
           "[inc-03 · 9d ago] Edge runtime lacks full Node stream support and enforces 25s initial response limit.",
         ],
+        total_retrieved: 1,
+        relevant_count: 1,
+        direct_count: 1,
+        indirect_count: 0,
+        excluded_count: 0,
+        supporting_incident_ids: ["inc-03"],
+        recalled_memories: [
+          {
+            memory_id: "inc-03",
+            incident_id: "inc-03",
+            text: "[inc-03 · 9d ago] Edge runtime lacks full Node stream support and enforces 25s initial response limit.",
+            relevance: "direct",
+            relevance_reason: "Matched anchors: vercel.json, edge, api/export; shared failure domain: Vercel Edge runtime compatibility & timeouts",
+            score: null,
+            included_in_analysis: true,
+          },
+        ],
       },
     };
   }
@@ -206,6 +290,13 @@ function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
       recall_latency_ms: 95,
       memories_matched: 0,
       raw_memories: [],
+      total_retrieved: 0,
+      relevant_count: 0,
+      direct_count: 0,
+      indirect_count: 0,
+      excluded_count: 0,
+      supporting_incident_ids: [],
+      recalled_memories: [],
     },
   };
 }

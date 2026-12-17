@@ -1,6 +1,6 @@
 "use client";
 
-import { MemoryEvent, RetainedMemoryItem } from "@/lib/types";
+import { MemoryEvent, RecalledMemoryDetail, RetainedMemoryItem } from "@/lib/types";
 
 interface MemoryInspectorProps {
   open: boolean;
@@ -10,6 +10,11 @@ interface MemoryInspectorProps {
   liveMemories: RetainedMemoryItem[];
   activeSignals: string[];
   rawMemories: string[];
+  recalledMemories?: RecalledMemoryDetail[];
+  totalRetrieved?: number;
+  relevantCount?: number;
+  excludedCount?: number;
+  supportingIncidentIds?: string[];
   recallLatencyMs: number | null;
 }
 
@@ -21,9 +26,27 @@ export function MemoryInspector({
   liveMemories,
   activeSignals,
   rawMemories,
+  recalledMemories = [],
+  totalRetrieved,
+  relevantCount,
+  excludedCount,
+  supportingIncidentIds = [],
   recallLatencyMs,
 }: MemoryInspectorProps) {
   if (!open) return null;
+
+  const hasClassified = recalledMemories.length > 0 || totalRetrieved !== undefined;
+  const retrievedTotal = totalRetrieved ?? recalledMemories.length ?? rawMemories.length;
+  const relevantTotal =
+    relevantCount ??
+    (recalledMemories.length > 0
+      ? recalledMemories.filter((m) => m.included_in_analysis).length
+      : rawMemories.length);
+  const excludedTotal =
+    excludedCount ??
+    (recalledMemories.length > 0
+      ? recalledMemories.filter((m) => !m.included_in_analysis).length
+      : 0);
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/20 backdrop-blur-[1px]">
@@ -80,19 +103,100 @@ export function MemoryInspector({
               </p>
             )}
 
-            {rawMemories.length > 0 && (
-              <div className="space-y-2 pt-2">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-                  Recalled Context
-                </span>
-                {rawMemories.map((mem, idx) => (
-                  <div
-                    key={idx}
-                    className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 text-xs font-mono text-emerald-950 leading-relaxed"
-                  >
-                    {mem}
+            {(hasClassified || rawMemories.length > 0) && (
+              <div className="space-y-2.5 pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                    Recall Relevance & Filtering
+                  </span>
+                  <span className="text-[11px] font-mono text-zinc-500">
+                    {retrievedTotal} retrieved · {relevantTotal} relevant · {excludedTotal} excluded
+                  </span>
+                </div>
+
+                {supportingIncidentIds.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                      Supporting IDs:
+                    </span>
+                    {supportingIncidentIds.map((id) => (
+                      <span
+                        key={id}
+                        className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-emerald-800"
+                      >
+                        {id}
+                      </span>
+                    ))}
                   </div>
-                ))}
+                )}
+
+                {recalledMemories.length > 0 ? (
+                  <div className="space-y-2">
+                    {recalledMemories.map((mem, idx) => {
+                      const badgeClass =
+                        mem.relevance === "direct"
+                          ? "border-emerald-200 bg-emerald-100 text-emerald-800"
+                          : mem.relevance === "indirect"
+                          ? "border-amber-200 bg-amber-100 text-amber-800"
+                          : "border-zinc-200 bg-zinc-100 text-zinc-600";
+                      const cardClass =
+                        mem.relevance === "direct"
+                          ? "border-emerald-200 bg-emerald-50/70 text-emerald-950"
+                          : mem.relevance === "indirect"
+                          ? "border-amber-200 bg-amber-50/60 text-amber-950"
+                          : "border-zinc-200 bg-zinc-50/60 text-zinc-500";
+                      const tierLabel =
+                        mem.relevance === "direct"
+                          ? "DIRECT"
+                          : mem.relevance === "indirect"
+                          ? "INDIRECT"
+                          : "UNRELATED · EXCLUDED";
+
+                      return (
+                        <div
+                          key={`${mem.memory_id || "mem"}-${idx}`}
+                          className={`rounded-lg border p-3 text-xs space-y-1.5 ${cardClass}`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`rounded border px-1.5 py-0.5 text-[10px] font-mono font-semibold ${badgeClass}`}
+                              >
+                                {tierLabel}
+                              </span>
+                              {mem.incident_id && (
+                                <span className="rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-mono text-zinc-700 border border-zinc-200">
+                                  {mem.incident_id}
+                                </span>
+                              )}
+                            </div>
+                            {typeof mem.score === "number" && (
+                              <span className="text-[10px] font-mono text-zinc-500">
+                                score {mem.score.toFixed(3)}
+                              </span>
+                            )}
+                          </div>
+                          <p className="font-mono leading-relaxed">{mem.text}</p>
+                          <p className="text-[11px] opacity-80">{mem.relevance_reason}</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : rawMemories.length > 0 ? (
+                  rawMemories.map((mem, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 text-xs font-mono text-emerald-950 leading-relaxed"
+                    >
+                      {mem}
+                    </div>
+                  ))
+                ) : (
+                  <p className="text-xs text-zinc-500">
+                    No relevant historical memories matched this diff
+                    {excludedTotal > 0 ? ` (${excludedTotal} unrelated candidate(s) excluded).` : "."}
+                  </p>
+                )}
               </div>
             )}
           </div>

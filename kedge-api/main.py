@@ -1,4 +1,5 @@
 import ast
+import inspect
 import json
 import logging
 import os
@@ -6,7 +7,7 @@ import re
 import subprocess
 import threading
 import time
-from typing import Callable, List, Optional, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import httpx
 from dotenv import load_dotenv
@@ -201,21 +202,220 @@ class ParseIncidentRequest(BaseModel):
     raw_log: str
 
 
-def extract_signals(diff_text: str) -> List[str]:
-    signals = []
-    seen = set()
+GENERIC_STOPWORDS = {
+    "test",
+    "tests",
+    "py",
+    "ts",
+    "js",
+    "json",
+    "file",
+    "files",
+    "code",
+    "line",
+    "lines",
+    "data",
+    "type",
+    "types",
+    "dict",
+    "list",
+    "str",
+    "int",
+    "bool",
+    "any",
+    "true",
+    "false",
+    "none",
+    "null",
+    "self",
+    "cls",
+    "return",
+    "import",
+    "from",
+    "def",
+    "class",
+    "async",
+    "await",
+    "value",
+    "values",
+    "name",
+    "item",
+    "items",
+    "error",
+    "config",
+    "update",
+    "change",
+    "added",
+    "export",
+    "exports",
+    "index",
+    "todo",
+    "note",
+    "fixme",
+    "http",
+    "https",
+    "route",
+    "app",
+    "src",
+    "backend",
+    "infra",
+    "util",
+    "utils",
+    "main",
+    "helper",
+    "helpers",
+    "request",
+    "response",
+    "client",
+    "server",
+    "default",
+    "param",
+    "params",
+    "args",
+    "kwargs",
+    "assert",
+    "pytest",
+    "parametrize",
+    "mark",
+}
 
-    def add(item: str):
-        clean = item.strip()
+FAILURE_DOMAINS: Dict[str, Tuple[str, str, str]] = {
+    "env_secrets": (
+        r"(?:os\.environ\b|os\.getenv\b|process\.env\b|\b[A-Z0-9_]*(?:SECRET|API_KEY|TOKEN|PASSWORD)\b)",
+        r"(?:os\.environ|environment\s+variable|KeyError|\benv\b|missing\s+[A-Z0-9_]{3,}|secret)",
+        "missing or unvalidated environment secrets",
+    ),
+    "dns_spf": (
+        r"(?:\bv=spf1\b|\bspf\b|\bzoho\b|\bmailgun\b|\bTXT\b|\bcloudflare_record\b|\bdns\b)",
+        r"(?:\bspf\b|\bTXT\b|\bzoho\b|\bmailgun\b|550\s*5\.7\.26|\bdns\b|root\s+TXT)",
+        "DNS / SPF TXT record configuration",
+    ),
+    "serverless_edge": (
+        r"(?:vercel\.json|\bruntime\b\s*[:=]\s*[\"']?edge\b|\bmaxDuration\b|\bedge\s+runtime\b)",
+        r"(?:edge\s+runtime|vercel\.json|\bmaxDuration\b|504\s+GATEWAY_TIMEOUT|fs\s+is\s+not\s+defined|Node\.js\s+runtime|25s\s+timeout)",
+        "Vercel Edge runtime compatibility & timeouts",
+    ),
+    "rate_limit_llm": (
+        r"(?:\bgroq\b|\bopenai\b|\bRateLimitError\b|\b429\b|\bbackoff\b|\bfallback\b|\bretry\b)",
+        r"(?:RateLimitError|\b429\b|\bgroq\b|rate[- ]limit|fallback\s+model|qwen)",
+        "LLM rate-limit cascade & fallback handling",
+    ),
+    "cors_auth": (
+        r"(?:\bCORSMiddleware\b|\ballow_origins\b|\ballow_origin_regex\b|\bjwt\b|\boauth\b|\bbearer\b|\bhmac\b|\bsignature\b|\bmiddleware\b|\bcors\b)",
+        r"(?:\bCORS\b|\ballow_origins\b|\b403\b|\b401\b|\bJWT\b|\bBearer\b|auth\s+middleware|bypass|preflight)",
+        "CORS / authentication middleware enforcement",
+    ),
+    "sql_migration": (
+        r"(?:\bALTER\s+TABLE\b|\bDROP\s+COLUMN\b|\bCREATE\s+INDEX\b|\bMIGRATE\b|\.sql\b)",
+        r"(?:ALTER\s+TABLE|LockNotAvailable|CONCURRENTLY|table\s+lock|migration|lock\s+timeout)",
+        "SQL DDL table locking during migrations",
+    ),
+    "http_timeout": (
+        r"(?:requests\.(?:get|post|put|delete|patch)\(|httpx\.(?:get|post|put|Client|AsyncClient)|timeout\s*=)",
+        r"(?:WorkerTimeout|WORKER\s+TIMEOUT|without\s+(?:explicit\s+)?timeout|requests\.(?:get|post)|httpx)",
+        "unbounded outbound HTTP timeouts",
+    ),
+    "cache_oom": (
+        r"(?:\bredis\b|\bmaxmemory\b|\bcache\.set\b|\bex\s*=|\bttl\b)",
+        r"(?:\bRedis\b|OutOfMemoryError|\bmaxmemory\b|\bTTL\b|cache\.set)",
+        "Redis / cache memory exhaustion without TTL",
+    ),
+    "db_pool": (
+        r"(?:\bpool_size\b|\bmax_connections\b|\bsessionmaker\b|\bcreate_engine\b|\bQueuePool\b)",
+        r"(?:QueuePool|pool_size|connection\s+pool|SQLAlchemy|TimeoutError)",
+        "database connection pool exhaustion",
+    ),
+    "serialization_encoding": (
+        r"(?:\bjsonable_encoder\b|\bENCODERS_BY_TYPE\b|\bbytearray\b|\bmemoryview\b|\bencoders\.py\b|\bdecimal_encoder\b)",
+        r"(?:\bjsonable_encoder\b|\bENCODERS_BY_TYPE\b|\bbytearray\b|\bmemoryview\b|UnicodeDecodeError|serialization|encoders\.py)",
+        "data serialization & binary type encoding",
+    ),
+}
+
+HIGH_SPECIFICITY_TOKENS = (
+    "v=spf1",
+    "spf",
+    "zoho",
+    "mailgun",
+    "cloudflare",
+    "txt",
+    "vercel.json",
+    "maxduration",
+    "edge",
+    "gunicorn",
+    "render",
+    "webhook",
+    "hmac",
+    "cors",
+    "allow_origins",
+    "jwt",
+    "bearer",
+    "oauth",
+    "redis",
+    "maxmemory",
+    "sqlalchemy",
+    "queuepool",
+    "pool_size",
+    "httpx",
+    "ratelimiterror",
+    "429",
+    "bytearray",
+    "memoryview",
+    "jsonable_encoder",
+    "encoders_by_type",
+)
+
+
+def extract_diff_context(diff_text: str) -> Dict[str, Any]:
+    """Extract touched files, AST/code symbols, env vars, failure domains, and clean recall anchors."""
+    files: List[str] = []
+    file_paths: List[str] = []
+    symbols: List[str] = []
+    env_vars: List[str] = []
+    domains: List[str] = []
+    strong_anchors: List[str] = []
+    secondary_anchors: List[str] = []
+    signals: List[str] = []
+
+    seen_files = set()
+    seen_paths = set()
+    seen_symbols = set()
+    seen_envs = set()
+    seen_strong = set()
+    seen_secondary = set()
+    seen_signals = set()
+
+    def add_unique(target: List[str], seen: set, value: str):
+        clean = value.strip()
         if clean and clean not in seen:
             seen.add(clean)
-            signals.append(clean)
+            target.append(clean)
 
-    # 1. File paths & extensions touched in the diff
-    for f in re.findall(r"[\w./-]+\.(?:py|ts|tsx|js|jsx|json|tf|yaml|yml|env|sql|dockerfile)", diff_text, re.I):
-        add(f.split("/")[-1])
+    # 1. File paths & basenames touched in the diff (ordered longest extensions first so .json isn't truncated to .js)
+    file_pattern = (
+        r"(?<![A-Za-z0-9_])"
+        r"([\w./-]+\.(?:dockerfile|json|yaml|yml|tsx|jsx|ts|js|py|tf|env|sql))"
+        r"(?![A-Za-z0-9_])"
+    )
+    for full_path in re.findall(file_pattern, diff_text, re.I):
+        norm_path = re.sub(r"^(?:a|b)/", "", full_path.lstrip("./"))
+        basename = norm_path.split("/")[-1]
+        add_unique(file_paths, seen_paths, norm_path)
+        add_unique(files, seen_files, basename)
+        add_unique(signals, seen_signals, basename)
+        add_unique(strong_anchors, seen_strong, basename.lower())
+        # Meaningful multi-segment subpaths (e.g. backend/auth.py, infra/dns.tf, api/export)
+        parts = [p for p in norm_path.split("/") if p]
+        if len(parts) >= 2:
+            tail_two = "/".join(parts[-2:]).lower()
+            if tail_two != basename.lower():
+                add_unique(strong_anchors, seen_strong, tail_two)
+        if len(parts) >= 3:
+            parent_two = "/".join(parts[-3:-1]).lower()
+            if "api/" in f"{parent_two}/" or parent_two not in GENERIC_STOPWORDS:
+                add_unique(strong_anchors, seen_strong, parent_two)
 
-    # 2. AST parsing on added/context Python lines to capture functions, classes, imports & calls
+    # 2. AST parsing on added/context Python lines to capture functions, classes, imports
     py_lines = []
     for line in diff_text.splitlines():
         if line.startswith(("+++", "---", "@@", "diff ", "index ")):
@@ -227,32 +427,233 @@ def extract_signals(diff_text: str) -> List[str]:
             tree = ast.parse("\n".join(py_lines))
             for node in ast.walk(tree):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    add(node.name)
+                    add_unique(symbols, seen_symbols, node.name)
+                    add_unique(signals, seen_signals, node.name)
+                    low = node.name.lower()
+                    if low not in GENERIC_STOPWORDS and len(low) >= 3:
+                        if low.startswith("test_"):
+                            add_unique(secondary_anchors, seen_secondary, low)
+                        else:
+                            add_unique(strong_anchors, seen_strong, low)
                 elif isinstance(node, ast.ImportFrom) and node.module:
-                    add(node.module.split(".")[0])
+                    mod = node.module.split(".")[0]
+                    add_unique(symbols, seen_symbols, mod)
+                    add_unique(signals, seen_signals, mod)
+                    if mod.lower() not in GENERIC_STOPWORDS and len(mod) >= 3:
+                        add_unique(secondary_anchors, seen_secondary, mod.lower())
                 elif isinstance(node, ast.Import):
                     for alias in node.names:
-                        add(alias.name.split(".")[0])
+                        mod = alias.name.split(".")[0]
+                        add_unique(symbols, seen_symbols, mod)
+                        add_unique(signals, seen_signals, mod)
+                        if mod.lower() not in GENERIC_STOPWORDS and len(mod) >= 3:
+                            add_unique(secondary_anchors, seen_secondary, mod.lower())
         except SyntaxError:
             pass
 
-    # 3. Uppercase env vars / constants
+    # 3. Uppercase env vars / constants (excluding generic comment markers)
     for env_var in re.findall(r"\b[A-Z][A-Z0-9_]{3,}\b", diff_text):
-        add(env_var)
+        if env_var.lower() in GENERIC_STOPWORDS:
+            continue
+        add_unique(env_vars, seen_envs, env_var)
+        add_unique(signals, seen_signals, env_var)
+        add_unique(strong_anchors, seen_strong, env_var.lower())
 
-    # 4. General production-risk & infra patterns (SQL, HTTP timeouts, auth, Docker, DNS, serverless)
-    pattern_map = {
-        "sql_migration": r"\b(ALTER\s+TABLE|DROP\s+COLUMN|CREATE\s+INDEX|MIGRATE)\b",
-        "missing_timeout": r"\b(requests\.(get|post|put)|httpx\.|fetch\(|timeout)\b",
-        "auth_middleware": r"\b(jwt|oauth|bearer|hmac|signature|middleware|cors|allow_origins)\b",
-        "db_pool": r"\b(pool_size|max_connections|sessionmaker|redis|maxmemory)\b",
-        "infra_config": r"\b(webhook|render|zoho|spf|TXT|vercel|edge|runtime|dockerfile)\b",
+    # 4. High-specificity technical tokens present in diff
+    diff_lower = diff_text.lower()
+    for token in HIGH_SPECIFICITY_TOKENS:
+        if re.search(rf"(?<![a-z0-9_]){re.escape(token)}(?![a-z0-9_])", diff_lower):
+            add_unique(strong_anchors, seen_strong, token)
+
+    # 5. Active failure-mode domains
+    for domain_name, (diff_pat, _, _) in FAILURE_DOMAINS.items():
+        if re.search(diff_pat, diff_text, re.I):
+            domains.append(domain_name)
+            add_unique(signals, seen_signals, domain_name)
+
+    return {
+        "files": files,
+        "file_paths": file_paths,
+        "symbols": symbols,
+        "env_vars": env_vars,
+        "domains": domains,
+        "strong_anchors": strong_anchors,
+        "secondary_anchors": secondary_anchors,
+        "signals": signals[:10],
     }
-    for label, pattern in pattern_map.items():
-        if re.search(pattern, diff_text, re.I):
-            add(label)
 
-    return signals[:10]
+
+def extract_signals(diff_text: str) -> List[str]:
+    return extract_diff_context(diff_text)["signals"]
+
+
+def build_recall_query(ctx: Dict[str, Any]) -> str:
+    """Build a focused Hindsight recall query from files, symbols, env vars, and failure domains."""
+    parts: List[str] = []
+    if ctx["file_paths"]:
+        parts.append(f"files: {', '.join(ctx['file_paths'][:4])}")
+    elif ctx["files"]:
+        parts.append(f"files: {', '.join(ctx['files'][:4])}")
+    key_terms = (ctx["env_vars"][:4] + ctx["symbols"][:4])[:6]
+    if key_terms:
+        parts.append(f"symbols/variables: {', '.join(key_terms)}")
+    domain_labels = [FAILURE_DOMAINS[d][2] for d in ctx["domains"] if d in FAILURE_DOMAINS]
+    if domain_labels:
+        parts.append(f"failure modes: {', '.join(domain_labels[:3])}")
+    if not parts:
+        return f"Production incident or deployment failure related to: {', '.join(ctx['signals'][:6]) or 'code change'}"
+    return "Past production incidents or deployment failures involving " + "; ".join(parts)
+
+
+def extract_incident_id(text: str, metadata: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Return an explicit incident ID from metadata or memory text, or None if absent."""
+    if isinstance(metadata, dict):
+        meta_id = metadata.get("incident_id")
+        if isinstance(meta_id, str) and meta_id.strip():
+            return meta_id.strip().lower()
+    match = re.search(r"\b(inc-[a-z0-9-]+)\b", text or "", re.I)
+    return match.group(1).lower() if match else None
+
+
+def extract_hindsight_scores(item: Any) -> Tuple[Optional[float], Optional[Dict[str, float]]]:
+    """Extract genuine Hindsight recall scores if provided; never fabricate scores."""
+    scores_obj = getattr(item, "scores", None)
+    if scores_obj is None:
+        return None, None
+    breakdown: Dict[str, float] = {}
+    for field in ("final", "reranker", "semantic", "keyword"):
+        val = getattr(scores_obj, field, None)
+        if isinstance(val, (int, float)):
+            breakdown[field] = round(float(val), 4)
+    if not breakdown:
+        return None, None
+    primary = breakdown.get("reranker")
+    if primary is None:
+        primary = breakdown.get("final")
+    return primary, breakdown
+
+
+def _token_in_text(token: str, text_lower: str) -> bool:
+    if "/" in token or "." in token or "=" in token:
+        return token in text_lower
+    return bool(re.search(rf"(?<![a-z0-9_]){re.escape(token)}(?![a-z0-9_])", text_lower))
+
+
+def classify_memory_relevance(item: Any, ctx: Dict[str, Any]) -> Dict[str, Any]:
+    """Classify a single Hindsight RecallResult as direct, indirect, or unrelated."""
+    text = str(getattr(item, "text", "") or "").strip()
+    memory_id = str(getattr(item, "id", "") or "")
+    metadata = getattr(item, "metadata", None)
+    incident_id = extract_incident_id(text, metadata if isinstance(metadata, dict) else None)
+    raw_entities = getattr(item, "entities", None) or []
+    if isinstance(raw_entities, str):
+        entities_list = [e.strip() for e in raw_entities.split(",") if e.strip()]
+    else:
+        entities_list = [str(e).strip() for e in raw_entities if str(e).strip()]
+
+    score, score_breakdown = extract_hindsight_scores(item)
+    reranker_score = score_breakdown.get("reranker") if score_breakdown else None
+
+    search_surface = f"{text}\n{' '.join(entities_list)}".lower()
+
+    matched_strong = [a for a in ctx["strong_anchors"] if _token_in_text(a, search_surface)]
+    matched_secondary = [a for a in ctx["secondary_anchors"] if _token_in_text(a, search_surface)]
+    shared_domains = [
+        d for d in ctx["domains"]
+        if d in FAILURE_DOMAINS and re.search(FAILURE_DOMAINS[d][1], text, re.I)
+    ]
+
+    if (
+        len(matched_strong) >= 2
+        or (len(matched_strong) >= 1 and len(shared_domains) >= 1)
+        or (len(matched_strong) >= 1 and reranker_score is not None and reranker_score >= 0.55)
+    ):
+        relevance = "direct"
+    elif (
+        len(shared_domains) >= 1
+        or len(matched_strong) >= 1
+        or (len(matched_secondary) >= 1 and reranker_score is not None and reranker_score >= 0.5)
+    ):
+        relevance = "indirect"
+    else:
+        relevance = "unrelated"
+
+    reason_parts: List[str] = []
+    if matched_strong:
+        reason_parts.append(f"Matched anchors: {', '.join(matched_strong[:4])}")
+    if shared_domains:
+        labels = [FAILURE_DOMAINS[d][2] for d in shared_domains[:2]]
+        reason_parts.append(f"Shared failure domain: {', '.join(labels)}")
+    if not reason_parts and matched_secondary and relevance == "indirect":
+        reason_parts.append(f"Shared symbol ({', '.join(matched_secondary[:2])}) with high semantic match")
+    if relevance == "unrelated":
+        reason_parts.append(
+            "Excluded: no shared changed files, technical anchors, or failure-mode domains with this PR"
+        )
+
+    return {
+        "memory_id": memory_id,
+        "incident_id": incident_id,
+        "text": text,
+        "entities": entities_list[:5],
+        "relevance": relevance,
+        "relevance_reason": "; ".join(reason_parts),
+        "score": score,
+        "scores": score_breakdown,
+        "included_in_analysis": relevance in ("direct", "indirect"),
+    }
+
+
+def select_supporting_memories(
+    classified: List[Dict[str, Any]],
+    max_items: int = 5,
+) -> List[Dict[str, Any]]:
+    """Prioritize direct matches over indirect ones and deduplicate near-identical facts."""
+    ordered = [m for m in classified if m["relevance"] == "direct"] + [
+        m for m in classified if m["relevance"] == "indirect"
+    ]
+    selected: List[Dict[str, Any]] = []
+    seen_fingerprints = set()
+    for mem in ordered:
+        norm = re.sub(r"[^a-z0-9]+", " ", mem["text"].lower()).strip()
+        fingerprint = (mem["incident_id"] or "", norm[:90])
+        if fingerprint in seen_fingerprints:
+            continue
+        seen_fingerprints.add(fingerprint)
+        selected.append(mem)
+        if len(selected) >= max_items:
+            break
+    return selected
+
+
+def ground_cited_incidents(
+    raw_citations: Any,
+    supporting_memories: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Keep only cited incidents whose ID matches a supporting relevant memory."""
+    if not isinstance(raw_citations, list) or not supporting_memories:
+        return []
+    allowed_ids = set()
+    for mem in supporting_memories:
+        if mem.get("incident_id"):
+            allowed_ids.add(mem["incident_id"].lower())
+        if mem.get("memory_id"):
+            allowed_ids.add(mem["memory_id"].lower())
+
+    grounded: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for item in raw_citations:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id", "")).strip()
+        if not cid:
+            continue
+        cid_norm = cid.lower()
+        if cid_norm not in allowed_ids or cid_norm in seen_ids:
+            continue
+        seen_ids.add(cid_norm)
+        grounded.append(item)
+    return grounded
 
 
 @app.get("/health")
@@ -317,9 +718,10 @@ def log_incident(payload: IncidentRequest):
     client = get_hindsight()
     try:
         t0 = time.perf_counter()
+        inc_id = f"inc-{int(time.time())}"
         memory_text = format_incident_memory(
             {
-                "id": f"inc-{int(time.time())}",
+                "id": inc_id,
                 "date": "Just now",
                 "title": payload.title,
                 "error_log": payload.error_log,
@@ -327,13 +729,25 @@ def log_incident(payload: IncidentRequest):
                 "fix": payload.fix,
             }
         )
+        retain_kwargs: Dict[str, Any] = {
+            "bank_id": HINDSIGHT_BANK_ID,
+            "content": memory_text,
+        }
+        try:
+            sig = inspect.signature(client.retain)
+            if "metadata" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                retain_kwargs["metadata"] = {"incident_id": inc_id, "title": payload.title[:120]}
+        except (TypeError, ValueError):
+            pass
         _run_hindsight_op(
             client,
-            lambda: client.retain(bank_id=HINDSIGHT_BANK_ID, content=memory_text),
+            lambda: client.retain(**retain_kwargs),
             operation="retain",
         )
         latency_ms = int((time.perf_counter() - t0) * 1000)
-        return {"status": "retained", "latency_ms": latency_ms}
+        return {"status": "retained", "incident_id": inc_id, "latency_ms": latency_ms}
     finally:
         if hasattr(client, "close"):
             client.close()
@@ -412,19 +826,20 @@ def fetch_github_pr(payload: FetchPRRequest):
 
 @app.post("/api/analyze")
 def analyze_diff(payload: AnalyzeRequest):
-    signals = extract_signals(payload.diff_text)
+    ctx = extract_diff_context(payload.diff_text)
+    signals = ctx["signals"]
     raw_memories: List[str] = []
+    classified_memories: List[Dict[str, Any]] = []
+    supporting_memories: List[Dict[str, Any]] = []
     recall_latency_ms = 0
     pattern_insight = ""
     reflect_latency_ms = 0
+    total_retrieved = 0
 
     if payload.use_memory:
         hindsight = get_hindsight()
         try:
-            query = (
-                f"Past production incidents, outages, or broken deployments involving: "
-                f"{', '.join(signals)}. Diff snippet:\n{payload.diff_text[:600]}"
-            )
+            query = build_recall_query(ctx)
             t0 = time.perf_counter()
             result = _run_hindsight_op(
                 hindsight,
@@ -432,44 +847,85 @@ def analyze_diff(payload: AnalyzeRequest):
                 operation="recall",
             )
             recall_latency_ms = int((time.perf_counter() - t0) * 1000)
-            raw_memories = [m.text for m in getattr(result, "results", []) if getattr(m, "text", None)][:5]
+            candidates = [
+                m for m in (getattr(result, "results", []) or [])
+                if getattr(m, "text", None)
+            ][:10]
+            total_retrieved = len(candidates)
 
-            try:
-                t1 = time.perf_counter()
-                reflect_res = _run_hindsight_op(
-                    hindsight,
-                    lambda: hindsight.reflect(
-                        bank_id=HINDSIGHT_BANK_ID,
-                        query=(
-                            f"In at most 2 concise plain-text sentences (no markdown headers, no bullets, no asterisks), "
-                            f"summarize recurring failure patterns and blast radius for signals: {', '.join(signals)}"
-                        ),
-                        budget="low",
-                    ),
-                    operation="reflect",
+            classified_memories = [classify_memory_relevance(m, ctx) for m in candidates]
+            supporting_memories = select_supporting_memories(classified_memories, max_items=5)
+            raw_memories = [m["text"] for m in supporting_memories]
+
+            if supporting_memories:
+                supporting_ids = sorted(
+                    {m["incident_id"] for m in supporting_memories if m.get("incident_id")}
                 )
-                reflect_latency_ms = int((time.perf_counter() - t1) * 1000)
-                raw_reflect = getattr(reflect_res, "text", "") or ""
-                cleaned = re.sub(r"[#*`]+", "", raw_reflect)
-                cleaned = re.sub(r"\s+", " ", cleaned).strip()
-                pattern_insight = cleaned[:420]
-            except HTTPException as exc:
-                if exc.status_code in (401, 403):
-                    raise
-                logger.warning("Hindsight reflect unavailable: %s", exc.detail)
-                pattern_insight = ""
-            except Exception as exc:
-                logger.warning("Hindsight reflect unavailable: %s", exc)
-                pattern_insight = ""
+                supporting_context = "\n".join(
+                    f"- [{m['relevance'].upper()} | {m.get('incident_id') or m['memory_id']}] {m['text']}"
+                    for m in supporting_memories
+                )
+                try:
+                    t1 = time.perf_counter()
+                    reflect_res = _run_hindsight_op(
+                        hindsight,
+                        lambda: hindsight.reflect(
+                            bank_id=HINDSIGHT_BANK_ID,
+                            query=(
+                                "In at most 2 concise plain-text sentences (no markdown headers, no bullets, no asterisks), "
+                                "summarize recurring failure patterns and blast radius ONLY across the directly or indirectly "
+                                f"relevant incidents ({', '.join(supporting_ids) or 'matched records'}). "
+                                "Distinguish direct matches from indirect patterns, and do NOT pull in unrelated infrastructure incidents."
+                            ),
+                            context=f"Relevant matched incidents for signals ({', '.join(signals)}):\n{supporting_context}",
+                            budget="low",
+                        ),
+                        operation="reflect",
+                    )
+                    reflect_latency_ms = int((time.perf_counter() - t1) * 1000)
+                    raw_reflect = getattr(reflect_res, "text", "") or ""
+                    cleaned = re.sub(r"[#*`]+", "", raw_reflect)
+                    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+                    pattern_insight = cleaned[:420]
+                except HTTPException as exc:
+                    if exc.status_code in (401, 403):
+                        raise
+                    logger.warning("Hindsight reflect unavailable: %s", exc.detail)
+                    pattern_insight = ""
+                except Exception as exc:
+                    logger.warning("Hindsight reflect unavailable: %s", exc)
+                    pattern_insight = ""
         finally:
             if hasattr(hindsight, "close"):
                 hindsight.close()
 
-    memory_block = (
-        "\n".join(f"- {m}" for m in raw_memories)
-        if raw_memories
-        else "None (stateless review — no organizational incident memory provided)."
-    )
+    direct_count = sum(1 for m in classified_memories if m["relevance"] == "direct")
+    indirect_count = sum(1 for m in classified_memories if m["relevance"] == "indirect")
+    relevant_count = direct_count + indirect_count
+    excluded_count = sum(1 for m in classified_memories if m["relevance"] == "unrelated")
+    supporting_incident_ids = []
+    seen_inc_ids = set()
+    for m in supporting_memories:
+        cid = m.get("incident_id")
+        if cid and cid not in seen_inc_ids:
+            seen_inc_ids.add(cid)
+            supporting_incident_ids.append(cid)
+
+    if not payload.use_memory:
+        memory_block = "None (stateless review — organizational incident memory disabled)."
+    elif supporting_memories:
+        memory_block = "\n".join(
+            f"- [{m['relevance'].upper()} | id={m.get('incident_id') or m['memory_id']}] {m['text']} "
+            f"(Reason: {m['relevance_reason']})"
+            for m in supporting_memories
+        )
+    elif total_retrieved > 0:
+        memory_block = (
+            f"None relevant ({total_retrieved} candidate memories were retrieved from Hindsight, "
+            "and all were excluded as unrelated to this diff)."
+        )
+    else:
+        memory_block = "None relevant (no historical memories were returned by Hindsight for this query)."
 
     system_prompt = (
         "You are Kedge, a pre-flight release risk analyzer. "
@@ -478,17 +934,22 @@ def analyze_diff(payload: AnalyzeRequest):
         '  "risk_level": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",\n'
         '  "risk_score": integer 0-100,\n'
         '  "headline": "concise 1-line warning",\n'
-        '  "explanation": "2-sentence explanation referencing past incidents if provided",\n'
+        '  "explanation": "2-sentence explanation grounded strictly in the diff and any relevant memories",\n'
         '  "blast_radius": ["Service or system 1", "Service or system 2"],\n'
         '  "checklist": ["actionable step 1", "actionable step 2"],\n'
         '  "cited_incidents": [{"id": "inc-01", "date": "14 days ago", "title": "...", "match_reason": "..."}]\n'
         "}\n"
-        "If no past incident memory is provided, give a standard stateless linter/code review (usually LOW risk unless obvious syntax bug) with cited_incidents: [] and blast_radius: []."
+        "Strict grounding rules:\n"
+        "1. Only cite incident IDs explicitly present in Relevant Hindsight Incident Memories. Never fabricate or guess incident IDs.\n"
+        "2. Distinguish DIRECT matches from INDIRECT patterns when explaining risk.\n"
+        "3. When no relevant historical memories are provided, evaluate ONLY the diff itself (usually LOW risk unless a real bug/risk exists in the code), "
+        "return cited_incidents: [] and blast_radius: [], and state clearly that no relevant historical incidents matching these files or changes were retrieved from memory — "
+        "NEVER claim that similar failures have never happened."
     )
 
     user_prompt = (
         f"PR Diff:\n```\n{payload.diff_text}\n```\n\n"
-        f"Recalled Hindsight Incident Memories:\n{memory_block}\n\n"
+        f"Relevant Hindsight Incident Memories:\n{memory_block}\n\n"
         f"Hindsight Reflect Pattern Synthesis:\n{pattern_insight or 'N/A'}"
     )
 
@@ -505,21 +966,36 @@ def analyze_diff(payload: AnalyzeRequest):
 
     content = completion.choices[0].message.content or "{}"
     parsed = json.loads(content)
+    grounded_citations = (
+        ground_cited_incidents(parsed.get("cited_incidents", []), supporting_memories)
+        if supporting_memories
+        else []
+    )
+    blast_radius = parsed.get("blast_radius", [])
+    if payload.use_memory and not supporting_memories and parsed.get("risk_level", "LOW") == "LOW":
+        blast_radius = []
 
     return {
         "risk_level": parsed.get("risk_level", "LOW"),
         "risk_score": parsed.get("risk_score", 20),
         "headline": parsed.get("headline", "Pre-flight check completed"),
         "explanation": parsed.get("explanation", ""),
-        "blast_radius": parsed.get("blast_radius", []),
+        "blast_radius": blast_radius,
         "pattern_insight": pattern_insight,
         "checklist": parsed.get("checklist", []),
-        "cited_incidents": parsed.get("cited_incidents", []),
+        "cited_incidents": grounded_citations,
         "inspector": {
             "signals_extracted": signals,
             "recall_latency_ms": recall_latency_ms,
             "reflect_latency_ms": reflect_latency_ms,
-            "memories_matched": len(raw_memories),
+            "memories_matched": len(supporting_memories),
             "raw_memories": raw_memories,
+            "total_retrieved": total_retrieved,
+            "relevant_count": relevant_count,
+            "direct_count": direct_count,
+            "indirect_count": indirect_count,
+            "excluded_count": excluded_count,
+            "supporting_incident_ids": supporting_incident_ids,
+            "recalled_memories": classified_memories,
         },
     }
