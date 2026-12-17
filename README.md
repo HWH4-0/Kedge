@@ -3,7 +3,7 @@
 > **Don't hit the same rock twice.**  
 > Organizational incident memory for every software release — powered by **Hindsight Cloud**, **Groq**, **FastAPI**, **Next.js**, and **Band AI Desktop**.
 
-🌐 **Live Application:** [Kedge](kedge-ai.vercel.app)
+🌐 **Visit:** [Kedge](kedge-ai.vercel.app)
 
 ---
 
