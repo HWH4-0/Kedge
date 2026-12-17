@@ -51,6 +51,14 @@ function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
         "Confirm environment variables are documented in README",
       ],
       cited_incidents: [],
+      memory_impact: {
+        has_impact: false,
+        impact_label: "Stateless baseline",
+        assessment_change: "Memory disabled",
+        score_delta: 0,
+        baseline_risk_level: "LOW",
+        baseline_risk_score: 18,
+      },
       inspector: {
         signals_extracted: signals,
         recall_latency_ms: 0,
@@ -279,12 +287,20 @@ function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
 
   return {
     risk_level: "LOW",
-    risk_score: 22,
+    risk_score: 18,
     headline: "No matching past incidents found in Hindsight",
     explanation:
       "Kedge queried Hindsight with extracted signals from your diff and found no high-risk historical outages tied to these files or configs.",
     checklist: ["Proceed with normal PR review and staging smoke test"],
     cited_incidents: [],
+    memory_impact: {
+      has_impact: false,
+      impact_label: "No impact",
+      assessment_change: "None due to memory",
+      score_delta: 0,
+      baseline_risk_level: "LOW",
+      baseline_risk_score: 18,
+    },
     inspector: {
       signals_extracted: signals,
       recall_latency_ms: 95,

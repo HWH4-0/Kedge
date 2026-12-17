@@ -39,6 +39,17 @@ export interface InspectorData {
   excluded_count?: number;
   supporting_incident_ids?: string[];
   recalled_memories?: RecalledMemoryDetail[];
+  hindsight_status?: string;
+  memory_error?: string | null;
+}
+
+export interface MemoryImpact {
+  has_impact: boolean;
+  impact_label: string;
+  assessment_change: string;
+  score_delta: number;
+  baseline_risk_level: RiskLevel;
+  baseline_risk_score: number;
 }
 
 export interface AnalyzeResponse {
@@ -50,6 +61,7 @@ export interface AnalyzeResponse {
   pattern_insight?: string;
   checklist: string[];
   cited_incidents: CitedIncident[];
+  memory_impact?: MemoryImpact;
   inspector: InspectorData;
 }
 

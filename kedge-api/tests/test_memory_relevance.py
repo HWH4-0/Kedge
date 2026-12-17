@@ -183,9 +183,13 @@ def make_recall_item(id_: str, text: str, entities=None, scores=None, metadata=N
 def reset_bank_cache():
     with main._bank_init_lock:
         main._initialized_banks.clear()
+    with main._baseline_cache_lock:
+        main._baseline_cache.clear()
     yield
     with main._bank_init_lock:
         main._initialized_banks.clear()
+    with main._baseline_cache_lock:
+        main._baseline_cache.clear()
 
 
 def test_extract_signals_handles_vercel_json_without_truncating():
@@ -365,9 +369,11 @@ def test_fastapi_pr_16972_excludes_unrelated_edge_memories_and_skips_reflect(mon
     assert data["inspector"]["supporting_incident_ids"] == []
     assert data["inspector"]["raw_memories"] == []
     assert all(m["relevance"] == "unrelated" and not m["included_in_analysis"] for m in data["inspector"]["recalled_memories"])
-    user_msg = fake_groq.prompts[0][1]["content"]
-    assert "all were excluded as unrelated" in user_msg
-    assert "504 GATEWAY_TIMEOUT" not in user_msg
+    assert len(fake_groq.prompts) == 1
+    assert data["memory_impact"]["has_impact"] is False
+    assert data["memory_impact"]["impact_label"] == "No impact"
+    assert data["memory_impact"]["assessment_change"] == "None due to memory"
+    assert data["memory_impact"]["score_delta"] == 0
 
 
 def test_indirect_domain_match_distinguished_from_direct(monkeypatch):
@@ -515,3 +521,204 @@ def test_feedback_persistence_and_bank_initialization(monkeypatch):
     mem_after = client.get("/api/memories")
     assert mem_after.status_code == 200
     assert mem_after.json()["total"] == 1
+
+
+class SequencedGroq:
+    def __init__(self, responses: list[dict]):
+        self.responses = list(responses)
+        self.prompts = []
+        self.chat = SimpleNamespace(
+            completions=SimpleNamespace(create=self._create)
+        )
+
+    def _create(self, **kwargs):
+        self.prompts.append(kwargs["messages"])
+        payload = self.responses.pop(0) if self.responses else {}
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))]
+        )
+
+
+def test_zero_relevant_memories_preserves_stateless_score_exactly(monkeypatch):
+    """Regression: FastAPI PR #16972 with 10 unrelated memories must keep exact baseline score (e.g. 45 -> 45)."""
+    unrelated_10 = [
+        make_recall_item(
+            f"uuid-unrel-{i}",
+            f"Incident inc-0{i % 5 + 1} involved Vercel Edge Runtime 504 timeout or DNS SPF TXT collision.",
+            entities=["vercel.json", "dns.tf"],
+            scores={"final": 0.4 - i * 0.02, "reranker": 0.09, "semantic": 0.2, "keyword": None},
+        )
+        for i in range(10)
+    ]
+    fake_hs = FakeHindsight(recall_results=unrelated_10)
+    # Even if baseline returned MEDIUM 45/100, memory-assisted must NOT drop to 10/100 when 0 memories are relevant
+    seq_groq = SequencedGroq(
+        [
+            {
+                "risk_level": "MEDIUM",
+                "risk_score": 45,
+                "headline": "Encoder change may raise UnicodeDecodeError on non-UTF-8 bytes",
+                "explanation": "Extending ENCODERS_BY_TYPE decodes bytearray/memoryview as UTF-8.",
+                "blast_radius": ["Serialization"],
+                "checklist": ["Add non-UTF-8 edge-case tests"],
+                "cited_incidents": [],
+            },
+            # This second response must NEVER be called when 0 relevant memories exist
+            {
+                "risk_level": "LOW",
+                "risk_score": 10,
+                "headline": "Should not be called",
+                "explanation": "Should not be called",
+                "blast_radius": [],
+                "checklist": [],
+                "cited_incidents": [],
+            },
+        ]
+    )
+    monkeypatch.setattr(main, "get_hindsight", lambda: fake_hs)
+    monkeypatch.setattr(main, "get_groq", lambda: seq_groq)
+
+    client = TestClient(main.app)
+    stateless = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": False}).json()
+    assisted = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": True}).json()
+
+    assert stateless["risk_level"] == "MEDIUM"
+    assert stateless["risk_score"] == 45
+    assert assisted["risk_level"] == "MEDIUM"
+    assert assisted["risk_score"] == 45
+    assert assisted["inspector"]["total_retrieved"] == 10
+    assert assisted["inspector"]["relevant_count"] == 0
+    assert assisted["inspector"]["excluded_count"] == 10
+    assert assisted["cited_incidents"] == []
+    assert assisted["memory_impact"]["has_impact"] is False
+    assert assisted["memory_impact"]["impact_label"] == "No impact"
+    assert assisted["memory_impact"]["assessment_change"] == "None due to memory"
+    assert assisted["memory_impact"]["score_delta"] == 0
+    assert len(seq_groq.prompts) == 1
+    assert len(fake_hs.reflect_calls) == 0
+
+
+def test_direct_relevant_memory_produces_legitimate_score_increase(monkeypatch):
+    candidates = [
+        make_recall_item(
+            "uuid-1",
+            "[Incident inc-01 | 14 days ago] KeyError: 'WEBHOOK_SECRET' in backend/auth.py caused 502 outage.",
+            entities=["backend/auth.py", "WEBHOOK_SECRET"],
+            scores={"final": 0.92, "reranker": 0.95, "semantic": 0.88, "keyword": 0.9},
+        )
+    ]
+    fake_hs = FakeHindsight(recall_results=candidates)
+    seq_groq = SequencedGroq(
+        [
+            {
+                "risk_level": "LOW",
+                "risk_score": 18,
+                "headline": "Adds HMAC signature check in auth.py",
+                "explanation": "Baseline stateless review sees standard env lookup.",
+                "blast_radius": [],
+                "checklist": ["Run unit tests"],
+                "cited_incidents": [],
+            },
+            {
+                "risk_level": "CRITICAL",
+                "risk_score": 90,
+                "headline": "Missing WEBHOOK_SECRET check risks Render 502 outage",
+                "explanation": "Direct match to inc-01 in backend/auth.py escalated risk from 18 to 90.",
+                "blast_radius": ["Render Workers", "/webhook"],
+                "checklist": ["Provision WEBHOOK_SECRET in Render"],
+                "cited_incidents": [
+                    {"id": "inc-01", "date": "14 days ago", "title": "Render 502 Outage", "match_reason": "auth.py + WEBHOOK_SECRET"}
+                ],
+            },
+        ]
+    )
+    monkeypatch.setattr(main, "get_hindsight", lambda: fake_hs)
+    monkeypatch.setattr(main, "get_groq", lambda: seq_groq)
+
+    client = TestClient(main.app)
+    stateless = client.post("/api/analyze", json={"diff_text": WEBHOOK_AUTH_DIFF, "use_memory": False}).json()
+    assisted = client.post("/api/analyze", json={"diff_text": WEBHOOK_AUTH_DIFF, "use_memory": True}).json()
+
+    assert stateless["risk_score"] == 18
+    assert assisted["risk_level"] == "CRITICAL"
+    assert assisted["risk_score"] == 90
+    assert assisted["memory_impact"]["has_impact"] is True
+    assert assisted["memory_impact"]["score_delta"] == 72
+    assert "LOW → CRITICAL" in assisted["memory_impact"]["assessment_change"]
+    assert [c["id"] for c in assisted["cited_incidents"]] == ["inc-01"]
+
+
+def test_hindsight_api_failure_gracefully_falls_back_to_stateless(monkeypatch):
+    def fail_hindsight():
+        raise main.HTTPException(status_code=502, detail="Hindsight Cloud unreachable")
+
+    fake_groq = RecordingGroq(
+        {
+            "risk_level": "LOW",
+            "risk_score": 14,
+            "headline": "Stateless review",
+            "explanation": "Diff looks clean.",
+            "blast_radius": [],
+            "checklist": ["Run unit tests"],
+            "cited_incidents": [],
+        }
+    )
+    monkeypatch.setattr(main, "get_hindsight", fail_hindsight)
+    monkeypatch.setattr(main, "get_groq", lambda: fake_groq)
+
+    client = TestClient(main.app)
+    res = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": True})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["risk_level"] == "LOW"
+    assert data["risk_score"] == 14
+    assert data["cited_incidents"] == []
+    assert data["inspector"]["hindsight_status"] == "unavailable"
+    assert "Hindsight Cloud unreachable" in data["inspector"]["memory_error"]
+    assert data["memory_impact"]["has_impact"] is False
+    assert data["memory_impact"]["impact_label"] == "No impact"
+    assert data["memory_impact"]["assessment_change"] == "None due to memory"
+    assert "stateless analysis only" in data["explanation"].lower()
+
+
+def test_score_consistency_uses_shared_rubric_and_zero_temperature(monkeypatch):
+    captured_kwargs = []
+
+    class CaptureGroq:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            captured_kwargs.append(kwargs)
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content=json.dumps(
+                                {
+                                    "risk_level": "LOW",
+                                    "risk_score": 12,
+                                    "headline": "Safe change",
+                                    "explanation": "Safe additive change.",
+                                    "blast_radius": [],
+                                    "checklist": ["Run tests"],
+                                    "cited_incidents": [],
+                                }
+                            )
+                        )
+                    )
+                ]
+            )
+
+    fake_hs = FakeHindsight(recall_results=[])
+    monkeypatch.setattr(main, "get_hindsight", lambda: fake_hs)
+    monkeypatch.setattr(main, "get_groq", lambda: CaptureGroq())
+
+    client = TestClient(main.app)
+    r1 = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": False}).json()
+    r2 = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": True}).json()
+
+    assert r1["risk_score"] == r2["risk_score"] == 12
+    assert r1["risk_level"] == r2["risk_level"] == "LOW"
+    assert captured_kwargs[0]["temperature"] == 0.0
+    assert "LOW (0-25)" in captured_kwargs[0]["messages"][0]["content"]

@@ -15,6 +15,8 @@ interface MemoryInspectorProps {
   relevantCount?: number;
   excludedCount?: number;
   supportingIncidentIds?: string[];
+  hindsightStatus?: string;
+  memoryError?: string | null;
   recallLatencyMs: number | null;
 }
 
@@ -31,6 +33,8 @@ export function MemoryInspector({
   relevantCount,
   excludedCount,
   supportingIncidentIds = [],
+  hindsightStatus,
+  memoryError,
   recallLatencyMs,
 }: MemoryInspectorProps) {
   if (!open) return null;
@@ -113,6 +117,13 @@ export function MemoryInspector({
                     {retrievedTotal} retrieved · {relevantTotal} relevant · {excludedTotal} excluded
                   </span>
                 </div>
+
+                {hindsightStatus === "unavailable" && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+                    Hindsight unavailable — stateless baseline preserved
+                    {memoryError ? `: ${memoryError}` : "."}
+                  </div>
+                )}
 
                 {supportingIncidentIds.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5">

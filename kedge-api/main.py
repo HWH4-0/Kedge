@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import inspect
 import json
 import logging
@@ -35,6 +36,9 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 T = TypeVar("T")
 _bank_init_lock = threading.Lock()
 _initialized_banks: set[tuple[str, str]] = set()
+_baseline_cache_lock = threading.Lock()
+_baseline_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+BASELINE_CACHE_TTL_SECONDS = 20.0
 
 app = FastAPI(title="Kedge API", version="0.1.0")
 
@@ -824,10 +828,184 @@ def fetch_github_pr(payload: FetchPRRequest):
         raise HTTPException(status_code=502, detail=f"GitHub fetch error: {exc}")
 
 
+BASE_SCORING_RUBRIC = (
+    "Scoring scale and criteria (use strictly and consistently):\n"
+    "- LOW (0-25): Safe additive/refactor/test/type changes with no clear production outage vector.\n"
+    "- MEDIUM (26-59): Moderate runtime risk, missing edge-case guard, or config concern without known outage history.\n"
+    "- HIGH (60-84): Strong production risk (unvalidated critical config/secrets, breaking infra change, or verified historical match).\n"
+    "- CRITICAL (85-100): Imminent outage or security bypass matching a critical historical incident.\n"
+)
+
+
+def _normalize_verdict(parsed: Dict[str, Any]) -> Dict[str, Any]:
+    score = parsed.get("risk_score", 20)
+    try:
+        score = max(0, min(100, int(score)))
+    except (TypeError, ValueError):
+        score = 20
+    level = str(parsed.get("risk_level", "LOW")).upper()
+    if level not in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+        level = "LOW"
+    return {
+        "risk_level": level,
+        "risk_score": score,
+        "headline": str(parsed.get("headline", "Pre-flight check completed")),
+        "explanation": str(parsed.get("explanation", "")),
+        "blast_radius": list(parsed.get("blast_radius") or []),
+        "checklist": list(parsed.get("checklist") or []),
+        "cited_incidents": list(parsed.get("cited_incidents") or []),
+    }
+
+
+def run_stateless_assessment(diff_text: str) -> Dict[str, Any]:
+    """Run the deterministic baseline PR assessment using only the diff."""
+    diff_hash = hashlib.sha256(diff_text.encode("utf-8", errors="ignore")).hexdigest()
+    cache_key = (GROQ_MODEL, diff_hash)
+    now = time.monotonic()
+
+    with _baseline_cache_lock:
+        cached = _baseline_cache.get(cache_key)
+        if cached and (now - cached[0]) < BASELINE_CACHE_TTL_SECONDS:
+            return json.loads(json.dumps(cached[1]))
+
+    system_prompt = (
+        "You are Kedge, a pre-flight release risk analyzer performing a stateless code/diff review. "
+        "Return ONLY valid JSON matching this exact schema:\n"
+        "{\n"
+        '  "risk_level": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",\n'
+        '  "risk_score": integer 0-100,\n'
+        '  "headline": "concise 1-line summary",\n'
+        '  "explanation": "2-sentence explanation grounded strictly in the diff",\n'
+        '  "blast_radius": ["Service or system 1"],\n'
+        '  "checklist": ["actionable step 1", "actionable step 2"],\n'
+        '  "cited_incidents": []\n'
+        "}\n"
+        f"{BASE_SCORING_RUBRIC}"
+        "Evaluate ONLY the diff itself. Set cited_incidents to [] and keep blast_radius empty for low-risk code/test changes."
+    )
+    user_prompt = f"PR Diff:\n```\n{diff_text}\n```"
+
+    groq = get_groq()
+    completion = groq.chat.completions.create(
+        model=GROQ_MODEL,
+        temperature=0.0,
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    )
+    parsed = json.loads(completion.choices[0].message.content or "{}")
+    verdict = _normalize_verdict(parsed)
+    verdict["cited_incidents"] = []
+    if verdict["risk_level"] == "LOW":
+        verdict["blast_radius"] = []
+
+    with _baseline_cache_lock:
+        # Bound cache size to avoid unbounded growth
+        if len(_baseline_cache) >= 64:
+            _baseline_cache.clear()
+        _baseline_cache[cache_key] = (now, json.loads(json.dumps(verdict)))
+
+    return verdict
+
+
+def run_memory_grounded_assessment(
+    diff_text: str,
+    baseline: Dict[str, Any],
+    supporting_memories: List[Dict[str, Any]],
+    pattern_insight: str,
+) -> Dict[str, Any]:
+    """Re-evaluate risk using baseline assessment plus verified relevant Hindsight memories."""
+    memory_block = "\n".join(
+        f"- [{m['relevance'].upper()} | id={m.get('incident_id') or m['memory_id']}] {m['text']} "
+        f"(Reason: {m['relevance_reason']})"
+        for m in supporting_memories
+    )
+    system_prompt = (
+        "You are Kedge, a pre-flight release risk analyzer. "
+        "You are given a Stateless Baseline Assessment and Relevant Hindsight Incident Memories.\n"
+        "Return ONLY valid JSON matching this exact schema:\n"
+        "{\n"
+        '  "risk_level": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",\n'
+        '  "risk_score": integer 0-100,\n'
+        '  "headline": "concise 1-line warning",\n'
+        '  "explanation": "2-sentence explanation citing matched historical evidence and distinguishing direct vs indirect matches",\n'
+        '  "blast_radius": ["Service or system 1", "Service or system 2"],\n'
+        '  "checklist": ["actionable step 1", "actionable step 2"],\n'
+        '  "cited_incidents": [{"id": "inc-01", "date": "14 days ago", "title": "...", "match_reason": "..."}]\n'
+        "}\n"
+        f"{BASE_SCORING_RUBRIC}"
+        "Strict grounding rules:\n"
+        "1. Start from the Stateless Baseline Assessment. Only adjust risk_level or risk_score when the relevant memories provide genuine evidence of historical failure or risk.\n"
+        "2. Do NOT treat a 'False Alarm' or 'downrank' feedback note as a production outage or risk escalation.\n"
+        "3. Only cite incident IDs explicitly present in Relevant Hindsight Incident Memories. Never fabricate incident IDs.\n"
+        "4. Clearly explain any score difference from the baseline using the matched incident evidence."
+    )
+    user_prompt = (
+        f"PR Diff:\n```\n{diff_text}\n```\n\n"
+        f"Stateless Baseline Assessment:\n"
+        f"- Risk: {baseline['risk_level']} ({baseline['risk_score']}/100)\n"
+        f"- Headline: {baseline['headline']}\n"
+        f"- Explanation: {baseline['explanation']}\n\n"
+        f"Relevant Hindsight Incident Memories:\n{memory_block}\n\n"
+        f"Hindsight Reflect Pattern Synthesis:\n{pattern_insight or 'N/A'}"
+    )
+
+    groq = get_groq()
+    completion = groq.chat.completions.create(
+        model=GROQ_MODEL,
+        temperature=0.0,
+        response_format={"type": "json_object"},
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    )
+    parsed = json.loads(completion.choices[0].message.content or "{}")
+    verdict = _normalize_verdict(parsed)
+    verdict["cited_incidents"] = ground_cited_incidents(
+        verdict.get("cited_incidents", []), supporting_memories
+    )
+    return verdict
+
+
 @app.post("/api/analyze")
 def analyze_diff(payload: AnalyzeRequest):
     ctx = extract_diff_context(payload.diff_text)
     signals = ctx["signals"]
+    baseline = run_stateless_assessment(payload.diff_text)
+
+    if not payload.use_memory:
+        return {
+            **baseline,
+            "pattern_insight": "",
+            "memory_impact": {
+                "has_impact": False,
+                "impact_label": "Stateless baseline",
+                "assessment_change": "Memory disabled",
+                "score_delta": 0,
+                "baseline_risk_level": baseline["risk_level"],
+                "baseline_risk_score": baseline["risk_score"],
+            },
+            "inspector": {
+                "signals_extracted": signals,
+                "recall_latency_ms": 0,
+                "reflect_latency_ms": 0,
+                "memories_matched": 0,
+                "raw_memories": [],
+                "total_retrieved": 0,
+                "relevant_count": 0,
+                "direct_count": 0,
+                "indirect_count": 0,
+                "excluded_count": 0,
+                "supporting_incident_ids": [],
+                "recalled_memories": [],
+                "hindsight_status": "disabled",
+                "memory_error": None,
+            },
+        }
+
     raw_memories: List[str] = []
     classified_memories: List[Dict[str, Any]] = []
     supporting_memories: List[Dict[str, Any]] = []
@@ -835,9 +1013,18 @@ def analyze_diff(payload: AnalyzeRequest):
     pattern_insight = ""
     reflect_latency_ms = 0
     total_retrieved = 0
+    hindsight_status = "ok"
+    memory_error: Optional[str] = None
 
-    if payload.use_memory:
+    try:
         hindsight = get_hindsight()
+    except HTTPException as exc:
+        hindsight = None
+        hindsight_status = "unavailable"
+        memory_error = str(exc.detail)
+        logger.warning("Hindsight client unavailable, falling back to stateless: %s", exc.detail)
+
+    if hindsight is not None:
         try:
             query = build_recall_query(ctx)
             t0 = time.perf_counter()
@@ -888,13 +1075,27 @@ def analyze_diff(payload: AnalyzeRequest):
                     cleaned = re.sub(r"\s+", " ", cleaned).strip()
                     pattern_insight = cleaned[:420]
                 except HTTPException as exc:
-                    if exc.status_code in (401, 403):
-                        raise
                     logger.warning("Hindsight reflect unavailable: %s", exc.detail)
                     pattern_insight = ""
                 except Exception as exc:
                     logger.warning("Hindsight reflect unavailable: %s", exc)
                     pattern_insight = ""
+        except HTTPException as exc:
+            hindsight_status = "unavailable"
+            memory_error = str(exc.detail)
+            logger.warning("Hindsight recall failed, falling back to stateless: %s", exc.detail)
+            classified_memories = []
+            supporting_memories = []
+            raw_memories = []
+            total_retrieved = 0
+        except Exception as exc:
+            hindsight_status = "unavailable"
+            memory_error = str(exc)
+            logger.warning("Hindsight recall error, falling back to stateless: %s", exc)
+            classified_memories = []
+            supporting_memories = []
+            raw_memories = []
+            total_retrieved = 0
         finally:
             if hasattr(hindsight, "close"):
                 hindsight.close()
@@ -911,79 +1112,61 @@ def analyze_diff(payload: AnalyzeRequest):
             seen_inc_ids.add(cid)
             supporting_incident_ids.append(cid)
 
-    if not payload.use_memory:
-        memory_block = "None (stateless review — organizational incident memory disabled)."
-    elif supporting_memories:
-        memory_block = "\n".join(
-            f"- [{m['relevance'].upper()} | id={m.get('incident_id') or m['memory_id']}] {m['text']} "
-            f"(Reason: {m['relevance_reason']})"
-            for m in supporting_memories
-        )
-    elif total_retrieved > 0:
-        memory_block = (
-            f"None relevant ({total_retrieved} candidate memories were retrieved from Hindsight, "
-            "and all were excluded as unrelated to this diff)."
-        )
+    if not supporting_memories:
+        # Preserve baseline assessment with zero artificial adjustment when no relevant memories exist
+        final_verdict = json.loads(json.dumps(baseline))
+        if hindsight_status == "unavailable":
+            note = "Hindsight memory was unavailable, so this verdict reflects stateless analysis only."
+        else:
+            note = "No relevant historical incidents matching these files or changes were retrieved from memory."
+        base_expl = final_verdict["explanation"].strip()
+        if "no relevant historical" not in base_expl.lower() and "hindsight memory was unavailable" not in base_expl.lower():
+            final_verdict["explanation"] = f"{base_expl} {note}".strip()
+        final_verdict["cited_incidents"] = []
+        memory_impact = {
+            "has_impact": False,
+            "impact_label": "No impact",
+            "assessment_change": "None due to memory",
+            "score_delta": 0,
+            "baseline_risk_level": baseline["risk_level"],
+            "baseline_risk_score": baseline["risk_score"],
+        }
     else:
-        memory_block = "None relevant (no historical memories were returned by Hindsight for this query)."
+        final_verdict = run_memory_grounded_assessment(
+            payload.diff_text,
+            baseline,
+            supporting_memories,
+            pattern_insight,
+        )
+        score_delta = final_verdict["risk_score"] - baseline["risk_score"]
+        level_changed = final_verdict["risk_level"] != baseline["risk_level"]
+        has_citations = len(final_verdict["cited_incidents"]) > 0
+        has_impact = level_changed or score_delta != 0 or has_citations
 
-    system_prompt = (
-        "You are Kedge, a pre-flight release risk analyzer. "
-        "Return ONLY valid JSON matching this exact schema:\n"
-        "{\n"
-        '  "risk_level": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",\n'
-        '  "risk_score": integer 0-100,\n'
-        '  "headline": "concise 1-line warning",\n'
-        '  "explanation": "2-sentence explanation grounded strictly in the diff and any relevant memories",\n'
-        '  "blast_radius": ["Service or system 1", "Service or system 2"],\n'
-        '  "checklist": ["actionable step 1", "actionable step 2"],\n'
-        '  "cited_incidents": [{"id": "inc-01", "date": "14 days ago", "title": "...", "match_reason": "..."}]\n'
-        "}\n"
-        "Strict grounding rules:\n"
-        "1. Only cite incident IDs explicitly present in Relevant Hindsight Incident Memories. Never fabricate or guess incident IDs.\n"
-        "2. Distinguish DIRECT matches from INDIRECT patterns when explaining risk.\n"
-        "3. When no relevant historical memories are provided, evaluate ONLY the diff itself (usually LOW risk unless a real bug/risk exists in the code), "
-        "return cited_incidents: [] and blast_radius: [], and state clearly that no relevant historical incidents matching these files or changes were retrieved from memory — "
-        "NEVER claim that similar failures have never happened."
-    )
+        if level_changed:
+            change_text = (
+                f"{score_delta:+d} pts ({baseline['risk_level']} → {final_verdict['risk_level']})"
+            )
+        elif score_delta != 0:
+            change_text = f"{score_delta:+d} pts"
+        elif has_citations:
+            change_text = f"Cited {', '.join(c['id'] for c in final_verdict['cited_incidents'][:3])} (score unchanged)"
+        else:
+            change_text = "None due to memory"
 
-    user_prompt = (
-        f"PR Diff:\n```\n{payload.diff_text}\n```\n\n"
-        f"Relevant Hindsight Incident Memories:\n{memory_block}\n\n"
-        f"Hindsight Reflect Pattern Synthesis:\n{pattern_insight or 'N/A'}"
-    )
-
-    groq = get_groq()
-    completion = groq.chat.completions.create(
-        model=GROQ_MODEL,
-        temperature=0.1,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-    )
-
-    content = completion.choices[0].message.content or "{}"
-    parsed = json.loads(content)
-    grounded_citations = (
-        ground_cited_incidents(parsed.get("cited_incidents", []), supporting_memories)
-        if supporting_memories
-        else []
-    )
-    blast_radius = parsed.get("blast_radius", [])
-    if payload.use_memory and not supporting_memories and parsed.get("risk_level", "LOW") == "LOW":
-        blast_radius = []
+        memory_impact = {
+            "has_impact": has_impact,
+            "impact_label": "Memory-influenced" if has_impact else "No impact",
+            "assessment_change": change_text,
+            "score_delta": score_delta,
+            "baseline_risk_level": baseline["risk_level"],
+            "baseline_risk_score": baseline["risk_score"],
+        }
 
     return {
-        "risk_level": parsed.get("risk_level", "LOW"),
-        "risk_score": parsed.get("risk_score", 20),
-        "headline": parsed.get("headline", "Pre-flight check completed"),
-        "explanation": parsed.get("explanation", ""),
-        "blast_radius": blast_radius,
+        **final_verdict,
         "pattern_insight": pattern_insight,
-        "checklist": parsed.get("checklist", []),
-        "cited_incidents": grounded_citations,
+        "memory_impact": memory_impact,
         "inspector": {
             "signals_extracted": signals,
             "recall_latency_ms": recall_latency_ms,
@@ -997,5 +1180,7 @@ def analyze_diff(payload: AnalyzeRequest):
             "excluded_count": excluded_count,
             "supporting_incident_ids": supporting_incident_ids,
             "recalled_memories": classified_memories,
+            "hindsight_status": hindsight_status,
+            "memory_error": memory_error,
         },
     }

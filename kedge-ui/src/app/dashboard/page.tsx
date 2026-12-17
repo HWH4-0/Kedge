@@ -535,11 +535,33 @@ export default function KedgeDashboard() {
                   withMemory.inspector.relevant_count ?? withMemory.inspector.memories_matched;
                 const excludedCount = withMemory.inspector.excluded_count ?? 0;
                 const supportingIds = withMemory.inspector.supporting_incident_ids ?? [];
-                const scoreDelta = withMemory.risk_score - withoutMemory.risk_score;
-                const memoryChangedAssessment =
-                  withMemory.risk_level !== withoutMemory.risk_level ||
-                  Math.abs(scoreDelta) >= 5 ||
-                  withMemory.cited_incidents.length > 0;
+                const backendImpact = withMemory.memory_impact;
+                const effectiveImpact =
+                  relevantCount === 0
+                    ? {
+                        has_impact: false,
+                        impact_label: "No impact",
+                        assessment_change: "None due to memory",
+                      }
+                    : backendImpact
+                    ? backendImpact
+                    : (() => {
+                        const scoreDelta = withMemory.risk_score - withoutMemory.risk_score;
+                        const levelChanged = withMemory.risk_level !== withoutMemory.risk_level;
+                        const changed =
+                          levelChanged || scoreDelta !== 0 || withMemory.cited_incidents.length > 0;
+                        return {
+                          has_impact: changed,
+                          impact_label: changed ? "Memory-influenced" : "No impact",
+                          assessment_change: changed
+                            ? `${scoreDelta >= 0 ? `+${scoreDelta}` : scoreDelta} pts${
+                                levelChanged
+                                  ? ` (${withoutMemory.risk_level} → ${withMemory.risk_level})`
+                                  : ""
+                              }`
+                            : "None due to memory",
+                        };
+                      })();
 
                 return (
                   <div className="rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 space-y-1.5 text-xs">
@@ -561,9 +583,8 @@ export default function KedgeDashboard() {
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
                       <span>
-                        {memoryChangedAssessment
-                          ? `Memory impact: Changed assessment (${scoreDelta >= 0 ? `+${scoreDelta}` : scoreDelta} pts${withMemory.risk_level !== withoutMemory.risk_level ? `, ${withoutMemory.risk_level} → ${withMemory.risk_level}` : ""})`
-                          : "Memory impact: Risk unchanged (no relevant historical incident altered the verdict)"}
+                        Memory impact: <strong className="font-medium text-zinc-700">{effectiveImpact.impact_label}</strong>
+                        {" · "}Assessment change: <strong className="font-medium text-zinc-700">{effectiveImpact.assessment_change}</strong>
                       </span>
                       {supportingIds.length > 0 && (
                         <span className="font-mono text-zinc-700">
@@ -758,6 +779,8 @@ export default function KedgeDashboard() {
         relevantCount={withMemory?.inspector.relevant_count}
         excludedCount={withMemory?.inspector.excluded_count}
         supportingIncidentIds={withMemory?.inspector.supporting_incident_ids || []}
+        hindsightStatus={withMemory?.inspector.hindsight_status}
+        memoryError={withMemory?.inspector.memory_error}
         recallLatencyMs={
           withMemory ? withMemory.inspector.recall_latency_ms : null
         }
