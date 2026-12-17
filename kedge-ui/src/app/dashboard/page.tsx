@@ -255,10 +255,11 @@ export default function KedgeDashboard() {
     setIsEditingDiff(false);
 
     try {
-      const [baseline, remembered] = await Promise.all([
-        analyzeDiff(diffText, false, useMock),
-        analyzeDiff(diffText, true, useMock),
-      ]);
+      // Single /api/analyze (use_memory=true) returns both memory-grounded and stateless_assessment
+      const remembered = await analyzeDiff(diffText, true, useMock);
+      const baseline =
+        remembered.stateless_assessment ??
+        (await analyzeDiff(diffText, false, useMock));
       setWithoutMemory(baseline);
       setWithMemory(remembered);
       setViewMode("memory");
@@ -417,7 +418,13 @@ export default function KedgeDashboard() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setUseMock((m) => !m)}
+              onClick={() => {
+                setUseMock((m) => !m);
+                setWithoutMemory(null);
+                setWithMemory(null);
+                setErrorMsg(null);
+                setMemoryTraceStatus("idle");
+              }}
               className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-mono text-zinc-600 hover:bg-zinc-50"
               title="Toggle between offline mock responses and FastAPI backend"
             >

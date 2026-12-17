@@ -75,6 +75,7 @@ export interface AnalyzeResponse {
   checklist: string[];
   cited_incidents: CitedIncident[];
   memory_impact?: MemoryImpact;
+  stateless_assessment?: AnalyzeResponse;
   inspector: InspectorData;
 }
 

@@ -43,7 +43,20 @@ HINDSIGHT_BASE_URL = (
 ).strip().rstrip("/")
 HINDSIGHT_BANK_ID = (os.getenv("HINDSIGHT_BANK_ID") or "prod-core").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_MODEL = (os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b").strip()
+GROQ_FALLBACK_MODELS = [
+    m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", "").split(",") if m.strip()
+]
+ALLOWED_COMPATIBLE_GROQ_MODELS = (
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "moonshotai/kimi-k2-instruct",
+    "qwen/qwen3-32b",
+)
 
 T = TypeVar("T")
 _bank_init_lock = threading.Lock()
@@ -51,9 +64,23 @@ _initialized_banks: set[tuple[str, str]] = set()
 _baseline_cache_lock = threading.Lock()
 _baseline_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
 _baseline_inflight: Dict[Tuple[str, str], Any] = {}
-BASELINE_CACHE_TTL_SECONDS = 60.0
+_memory_cache_lock = threading.Lock()
+_memory_verdict_cache: Dict[Tuple[str, str, str, str, str], Tuple[float, Dict[str, Any]]] = {}
+BASELINE_CACHE_TTL_SECONDS = 300.0
+MEMORY_CACHE_TTL_SECONDS = 300.0
 GROQ_TIMEOUT_SECONDS = 25.0
-MAX_PROMPT_DIFF_CHARS = 12000
+MAX_PROMPT_DIFF_CHARS = 8000
+MAX_COMPLETION_TOKENS_ANALYZE = 700
+MAX_COMPLETION_TOKENS_PARSE = 350
+MAX_RATE_LIMIT_RETRIES = 2
+MAX_RETRY_WAIT_SECONDS = 8.0
+MAX_TRANSIENT_RETRIES = 1
+
+
+def _invalidate_memory_verdict_cache() -> None:
+    """Clear memory-grounded verdict cache whenever retained incidents or feedback change."""
+    with _memory_cache_lock:
+        _memory_verdict_cache.clear()
 
 _auth_lock = threading.Lock()
 _auth_sessions: Dict[str, Dict[str, Any]] = {}
@@ -985,6 +1012,7 @@ def seed_incidents():
     finally:
         if hasattr(client, "close"):
             client.close()
+    _invalidate_memory_verdict_cache()
     return {"seeded": len(SEED_INCIDENTS)}
 
 
@@ -1032,6 +1060,7 @@ def log_incident(payload: IncidentRequest):
             lambda: client.retain(**retain_kwargs),
             operation="retain",
         )
+        _invalidate_memory_verdict_cache()
         latency_ms = int((time.perf_counter() - t0) * 1000)
         return {
             "status": "retained",
@@ -1069,6 +1098,67 @@ def _safe_groq_detail(exc: Exception) -> str:
     return msg[:300] if msg else exc.__class__.__name__
 
 
+def _parse_retry_after_seconds(exc: Exception) -> Optional[float]:
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if headers:
+        raw_ra = headers.get("retry-after") or headers.get("Retry-After")
+        if raw_ra is not None:
+            try:
+                val = float(str(raw_ra).strip())
+                if math.isfinite(val) and val >= 0:
+                    return val
+            except ValueError:
+                pass
+    text = str(exc)
+    match = re.search(
+        r"try again in\s+(?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s",
+        text,
+        re.IGNORECASE,
+    )
+    if match:
+        hours = float(match.group(1) or 0)
+        mins = float(match.group(2) or 0)
+        secs = float(match.group(3) or 0)
+        return hours * 3600.0 + mins * 60.0 + secs
+    return None
+
+
+def _classify_rate_limit_error(exc: RateLimitError) -> Tuple[str, bool, Optional[float]]:
+    """Return (limit_kind, is_daily_quota_exhausted, retry_after_seconds)."""
+    body_text = ""
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err_obj = body.get("error") if isinstance(body.get("error"), dict) else body
+        body_text = str(err_obj.get("message") or err_obj or "")
+    elif body:
+        body_text = str(body)
+
+    combined = f"{exc} {body_text}".lower()
+    retry_after = _parse_retry_after_seconds(exc)
+
+    if any(tok in combined for tok in ("requests per day", "(rpd)", "daily request")):
+        return ("RPD", True, retry_after)
+    if any(tok in combined for tok in ("tokens per day", "(tpd)", "daily token")):
+        return ("TPD", True, retry_after)
+    if "daily limit" in combined or "per day" in combined:
+        return ("daily quota", True, retry_after)
+    if any(tok in combined for tok in ("requests per minute", "(rpm)")):
+        return ("RPM", False, retry_after)
+    if any(tok in combined for tok in ("tokens per minute", "(tpm)")):
+        return ("TPM", False, retry_after)
+    return ("rate limit", False, retry_after)
+
+
+def _candidate_groq_models() -> List[str]:
+    models: List[str] = []
+    for m in [GROQ_MODEL, *GROQ_FALLBACK_MODELS]:
+        clean = m.strip()
+        if clean and clean not in models:
+            models.append(clean)
+    return models or ["openai/gpt-oss-120b"]
+
+
 def _parse_json_object(raw_content: str, operation: str) -> Dict[str, Any]:
     text = (raw_content or "").strip()
     if not text:
@@ -1102,18 +1192,20 @@ def _parse_json_object(raw_content: str, operation: str) -> Dict[str, Any]:
     return parsed
 
 
-def _call_groq_json(
+def _invoke_single_groq_model(
+    groq: Groq,
+    model_name: str,
     system_prompt: str,
     user_prompt: str,
     *,
     operation: str,
-    temperature: float = 0.0,
+    temperature: float,
+    max_tokens: int,
 ) -> Dict[str, Any]:
-    """Call Groq chat completions and translate provider/JSON failures into structured HTTPExceptions."""
-    groq = get_groq()
     kwargs: Dict[str, Any] = {
-        "model": GROQ_MODEL,
+        "model": model_name,
         "temperature": temperature,
+        "max_completion_tokens": max_tokens,
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -1121,27 +1213,133 @@ def _call_groq_json(
         ],
         "timeout": GROQ_TIMEOUT_SECONDS,
     }
-    try:
-        completion = groq.chat.completions.create(**kwargs)
-    except BadRequestError as exc:
-        if "json_validate_failed" in str(exc).lower():
-            logger.warning("Groq json_validate_failed during %s, retrying without response_format", operation)
-            kwargs.pop("response_format", None)
-            try:
-                completion = groq.chat.completions.create(**kwargs)
-            except Exception as retry_exc:
-                _raise_groq_http_error(retry_exc, operation)
-        else:
-            _raise_groq_http_error(exc, operation)
-    except Exception as exc:
-        _raise_groq_http_error(exc, operation)
+    if "gpt-oss" in model_name.lower():
+        kwargs["reasoning_effort"] = "low"
 
-    choices = getattr(completion, "choices", None) or []
-    content = getattr(getattr(choices[0], "message", None), "content", "") if choices else ""
-    return _parse_json_object(content or "", operation)
+    rl_attempt = 0
+    transient_attempt = 0
+
+    while True:
+        try:
+            completion = groq.chat.completions.create(**kwargs)
+            choices = getattr(completion, "choices", None) or []
+            content = (
+                getattr(getattr(choices[0], "message", None), "content", "")
+                if choices
+                else ""
+            )
+            return _parse_json_object(content or "", operation)
+        except BadRequestError as exc:
+            if "json_validate_failed" in str(exc).lower() and "response_format" in kwargs:
+                logger.warning(
+                    "Groq json_validate_failed on %s during %s, retrying without response_format",
+                    model_name,
+                    operation,
+                )
+                kwargs.pop("response_format", None)
+                continue
+            raise
+        except RateLimitError as exc:
+            limit_kind, is_daily_quota, retry_after = _classify_rate_limit_error(exc)
+            if is_daily_quota:
+                logger.warning(
+                    "Groq daily quota exhausted (%s) on %s during %s: %s",
+                    limit_kind,
+                    model_name,
+                    operation,
+                    _safe_groq_detail(exc),
+                )
+                raise
+            if retry_after is not None and retry_after > MAX_RETRY_WAIT_SECONDS:
+                logger.warning(
+                    "Groq %s Retry-After (%.1fs) exceeds bounded wait on %s during %s",
+                    limit_kind,
+                    retry_after,
+                    model_name,
+                    operation,
+                )
+                raise
+            if rl_attempt >= MAX_RATE_LIMIT_RETRIES:
+                raise
+            backoff = 0.75 * (2**rl_attempt)
+            wait_seconds = min(
+                MAX_RETRY_WAIT_SECONDS,
+                max(retry_after or 0.0, backoff),
+            )
+            logger.info(
+                "Groq temporary %s on %s during %s; retrying in %.2fs (%d/%d)",
+                limit_kind,
+                model_name,
+                operation,
+                wait_seconds,
+                rl_attempt + 1,
+                MAX_RATE_LIMIT_RETRIES,
+            )
+            time.sleep(wait_seconds)
+            rl_attempt += 1
+        except (APIConnectionError, APIStatusError) as exc:
+            status = getattr(exc, "status_code", None)
+            is_retryable = isinstance(exc, APIConnectionError) or (
+                isinstance(status, int) and status >= 500
+            )
+            if not is_retryable or transient_attempt >= MAX_TRANSIENT_RETRIES:
+                raise
+            logger.info(
+                "Transient Groq error on %s during %s; retrying in 0.50s",
+                model_name,
+                operation,
+            )
+            time.sleep(0.5)
+            transient_attempt += 1
 
 
-def _raise_groq_http_error(exc: Exception, operation: str) -> None:
+def _call_groq_json(
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    operation: str,
+    temperature: float = 0.0,
+    max_tokens: int = MAX_COMPLETION_TOKENS_ANALYZE,
+) -> Dict[str, Any]:
+    """Call Groq chat completions with bounded retries and explicit HTTP error mapping."""
+    groq = get_groq()
+    candidates = _candidate_groq_models()
+    last_exc: Optional[Exception] = None
+    last_model = candidates[0]
+
+    for idx, model_name in enumerate(candidates):
+        last_model = model_name
+        try:
+            return _invoke_single_groq_model(
+                groq,
+                model_name,
+                system_prompt,
+                user_prompt,
+                operation=operation,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        except RateLimitError as exc:
+            last_exc = exc
+            if idx < len(candidates) - 1:
+                logger.warning(
+                    "Falling back from rate-limited Groq model %s to %s",
+                    model_name,
+                    candidates[idx + 1],
+                )
+                continue
+            _raise_groq_http_error(exc, operation, model_name=model_name)
+        except Exception as exc:
+            _raise_groq_http_error(exc, operation, model_name=model_name)
+
+    assert last_exc is not None
+    _raise_groq_http_error(last_exc, operation, model_name=last_model)
+    return {}
+
+
+def _raise_groq_http_error(
+    exc: Exception, operation: str, *, model_name: str = GROQ_MODEL
+) -> None:
     """Map Groq SDK failures into explicit HTTP errors without leaking credentials."""
     if isinstance(exc, HTTPException):
         raise exc
@@ -1152,10 +1350,49 @@ def _raise_groq_http_error(exc: Exception, operation: str) -> None:
             detail=f"Groq API authentication failed during {operation}. Check GROQ_API_KEY configuration.",
         ) from exc
     if isinstance(exc, RateLimitError):
-        logger.warning("Groq rate limit/quota hit during %s: %s", operation, _safe_groq_detail(exc))
+        limit_kind, is_daily_quota, retry_after = _classify_rate_limit_error(exc)
+        safe_reason = _safe_groq_detail(exc)
+        headers = (
+            {"Retry-After": str(max(1, int(math.ceil(retry_after))))}
+            if retry_after is not None and retry_after > 0
+            else None
+        )
+        if is_daily_quota:
+            logger.warning(
+                "Groq daily quota exhausted (%s) on %s during %s: %s",
+                limit_kind,
+                model_name,
+                operation,
+                safe_reason,
+            )
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"Groq daily quota exhausted ({limit_kind}) for model '{model_name}' during {operation}. "
+                    f"Wait for daily reset or update GROQ_API_KEY plan/limits. ({safe_reason})"
+                ),
+                headers=headers,
+            ) from exc
+
+        wait_hint = (
+            f"{int(math.ceil(retry_after))}s"
+            if retry_after is not None and retry_after > 0
+            else "a moment"
+        )
+        logger.warning(
+            "Groq rate limit (%s) hit on %s during %s: %s",
+            limit_kind,
+            model_name,
+            operation,
+            safe_reason,
+        )
         raise HTTPException(
             status_code=429,
-            detail=f"Groq API rate limit or quota exceeded during {operation}. Please retry shortly or verify GROQ_API_KEY limits.",
+            detail=(
+                f"Groq rate limit ({limit_kind}) exceeded for model '{model_name}' during {operation}. "
+                f"Retry in {wait_hint}. ({safe_reason})"
+            ),
+            headers=headers,
         ) from exc
     if isinstance(exc, APITimeoutError):
         logger.warning("Groq timeout during %s: %s", operation, _safe_groq_detail(exc))
@@ -1187,17 +1424,16 @@ def parse_incident_log(payload: ParseIncidentRequest):
     if not payload.raw_log or not payload.raw_log.strip():
         raise HTTPException(status_code=400, detail="raw_log must not be empty.")
     system_prompt = (
-        "Extract a structured production incident from the raw error log or stack trace. "
-        "Return ONLY valid JSON with keys: "
-        '{"title": "short incident title", "error_log": "concise key error line", '
-        '"diff_summary": "likely code/config change that caused it", '
-        '"fix": "actionable pre-flight fix or checklist item"}'
+        "Extract a production incident JSON from the log:\n"
+        '{"title":"short title","error_log":"key error line",'
+        '"diff_summary":"likely trigger","fix":"actionable fix"}'
     )
     parsed = _call_groq_json(
         system_prompt,
         payload.raw_log[:4000],
         operation="incident log extraction",
         temperature=0.1,
+        max_tokens=MAX_COMPLETION_TOKENS_PARSE,
     )
     return {
         "title": parsed.get("title", "Production Incident"),
@@ -1342,8 +1578,9 @@ class _InflightBaseline:
 
 
 def run_stateless_assessment(diff_text: str) -> Dict[str, Any]:
-    """Run the deterministic baseline PR assessment with singleflight sharing for concurrent requests."""
-    diff_hash = hashlib.sha256(diff_text.encode("utf-8", errors="ignore")).hexdigest()
+    """Run the deterministic baseline PR assessment with singleflight sharing and safe prompt caching."""
+    prompt_diff = diff_text[:MAX_PROMPT_DIFF_CHARS]
+    diff_hash = hashlib.sha256(prompt_diff.encode("utf-8", errors="ignore")).hexdigest()
     cache_key = (GROQ_MODEL, diff_hash)
     inflight: Optional[_InflightBaseline] = None
     is_leader = False
@@ -1360,7 +1597,7 @@ def run_stateless_assessment(diff_text: str) -> Dict[str, Any]:
                 _baseline_inflight[cache_key] = inflight
                 is_leader = True
                 break
-        completed = existing_inflight.event.wait(timeout=GROQ_TIMEOUT_SECONDS + 5.0)
+        completed = existing_inflight.event.wait(timeout=GROQ_TIMEOUT_SECONDS + 15.0)
         if not completed:
             raise HTTPException(
                 status_code=504,
@@ -1373,26 +1610,20 @@ def run_stateless_assessment(diff_text: str) -> Dict[str, Any]:
 
     try:
         system_prompt = (
-            "You are Kedge, a pre-flight release risk analyzer performing a stateless code/diff review. "
-            "Return ONLY valid JSON matching this exact schema:\n"
-            "{\n"
-            '  "risk_level": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",\n'
-            '  "risk_score": integer 0-100,\n'
-            '  "headline": "concise 1-line summary",\n'
-            '  "explanation": "2-sentence explanation grounded strictly in the diff",\n'
-            '  "blast_radius": ["Service or system 1"],\n'
-            '  "checklist": ["actionable step 1", "actionable step 2"],\n'
-            '  "cited_incidents": []\n'
-            "}\n"
+            "Kedge pre-flight PR analyzer (stateless). Return ONLY JSON:\n"
+            '{"risk_level":"CRITICAL"|"HIGH"|"MEDIUM"|"LOW","risk_score":0-100,'
+            '"headline":"concise 1-line summary","explanation":"2 concise sentences grounded in diff",'
+            '"blast_radius":["service"],"checklist":["step 1"],"cited_incidents":[]}\n'
             f"{BASE_SCORING_RUBRIC}"
-            "Evaluate ONLY the diff itself. Set cited_incidents to [] and keep blast_radius empty for low-risk code/test changes."
+            "Evaluate ONLY the diff. Keep cited_incidents=[] and blast_radius=[] for LOW risk."
         )
-        user_prompt = f"PR Diff:\n```\n{diff_text[:MAX_PROMPT_DIFF_CHARS]}\n```"
+        user_prompt = f"Diff:\n```\n{prompt_diff}\n```"
         parsed = _call_groq_json(
             system_prompt,
             user_prompt,
             operation="stateless risk analysis",
             temperature=0.0,
+            max_tokens=MAX_COMPLETION_TOKENS_ANALYZE,
         )
         verdict = _normalize_verdict(parsed)
         verdict["cited_incidents"] = []
@@ -1425,39 +1656,52 @@ def run_memory_grounded_assessment(
     pattern_insight: str,
 ) -> Dict[str, Any]:
     """Re-evaluate risk using baseline assessment plus verified relevant Hindsight memories."""
+    prompt_diff = diff_text[:MAX_PROMPT_DIFF_CHARS]
+    diff_hash = hashlib.sha256(prompt_diff.encode("utf-8", errors="ignore")).hexdigest()
+    baseline_hash = hashlib.sha256(
+        json.dumps(
+            {
+                "risk_level": baseline.get("risk_level"),
+                "risk_score": baseline.get("risk_score"),
+                "headline": baseline.get("headline"),
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    memories_sig = [
+        (m.get("incident_id") or m.get("memory_id"), m.get("relevance"), m.get("text", "")[:200])
+        for m in supporting_memories
+    ]
+    memories_hash = hashlib.sha256(json.dumps(memories_sig).encode("utf-8")).hexdigest()
+    reflect_hash = hashlib.sha256(pattern_insight.encode("utf-8")).hexdigest()
+    mem_cache_key = (GROQ_MODEL, diff_hash, baseline_hash, memories_hash, reflect_hash)
+
+    with _memory_cache_lock:
+        cached = _memory_verdict_cache.get(mem_cache_key)
+        if cached and (time.monotonic() - cached[0]) < MEMORY_CACHE_TTL_SECONDS:
+            return json.loads(json.dumps(cached[1]))
+
     memory_block = "\n".join(
-        f"- [{m['relevance'].upper()} | id={m.get('incident_id') or m['memory_id']}] {m['text']} "
-        f"(Reason: {m['relevance_reason']})"
+        f"- [{m['relevance'].upper()} | id={m.get('incident_id') or m['memory_id']}] "
+        f"{m['text'][:420]} ({m['relevance_reason'][:140]})"
         for m in supporting_memories
     )
     system_prompt = (
-        "You are Kedge, a pre-flight release risk analyzer. "
-        "You are given a Stateless Baseline Assessment and Relevant Hindsight Incident Memories.\n"
-        "Return ONLY valid JSON matching this exact schema:\n"
-        "{\n"
-        '  "risk_level": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",\n'
-        '  "risk_score": integer 0-100,\n'
-        '  "headline": "concise 1-line warning",\n'
-        '  "explanation": "2-sentence explanation citing matched historical evidence and distinguishing direct vs indirect matches",\n'
-        '  "blast_radius": ["Service or system 1", "Service or system 2"],\n'
-        '  "checklist": ["actionable step 1", "actionable step 2"],\n'
-        '  "cited_incidents": [{"id": "inc-01", "date": "14 days ago", "title": "...", "match_reason": "..."}]\n'
-        "}\n"
+        "Kedge pre-flight PR analyzer (memory-grounded). Return ONLY JSON:\n"
+        '{"risk_level":"CRITICAL"|"HIGH"|"MEDIUM"|"LOW","risk_score":0-100,'
+        '"headline":"concise warning","explanation":"2 sentences citing matched evidence (direct vs indirect)",'
+        '"blast_radius":["service"],"checklist":["step 1"],'
+        '"cited_incidents":[{"id":"inc-01","date":"14d ago","title":"...","match_reason":"..."}]}\n'
         f"{BASE_SCORING_RUBRIC}"
-        "Strict grounding rules:\n"
-        "1. Start from the Stateless Baseline Assessment. Only adjust risk_level or risk_score when the relevant memories provide genuine evidence of historical failure or risk.\n"
-        "2. Do NOT treat a 'False Alarm' or 'downrank' feedback note as a production outage or risk escalation.\n"
-        "3. Only cite incident IDs explicitly present in Relevant Hindsight Incident Memories. Never fabricate incident IDs.\n"
-        "4. Clearly explain any score difference from the baseline using the matched incident evidence."
+        "Rules: 1) Start from Baseline Assessment; only adjust score for genuine historical failure evidence. "
+        "2) Never treat False Alarm notes as outages. 3) Cite ONLY IDs present in Relevant Memories. "
+        "4) Explain any score delta from baseline using cited evidence."
     )
     user_prompt = (
-        f"PR Diff:\n```\n{diff_text[:MAX_PROMPT_DIFF_CHARS]}\n```\n\n"
-        f"Stateless Baseline Assessment:\n"
-        f"- Risk: {baseline['risk_level']} ({baseline['risk_score']}/100)\n"
-        f"- Headline: {baseline['headline']}\n"
-        f"- Explanation: {baseline['explanation']}\n\n"
-        f"Relevant Hindsight Incident Memories:\n{memory_block}\n\n"
-        f"Hindsight Reflect Pattern Synthesis:\n{pattern_insight or 'N/A'}"
+        f"Diff:\n```\n{prompt_diff}\n```\n"
+        f"Baseline: {baseline['risk_level']} ({baseline['risk_score']}/100) - {baseline['headline']}\n"
+        f"Relevant Memories:\n{memory_block}\n"
+        f"Reflect Pattern: {pattern_insight or 'N/A'}"
     )
 
     parsed = _call_groq_json(
@@ -1465,12 +1709,56 @@ def run_memory_grounded_assessment(
         user_prompt,
         operation="memory-grounded risk analysis",
         temperature=0.0,
+        max_tokens=MAX_COMPLETION_TOKENS_ANALYZE,
     )
     verdict = _normalize_verdict(parsed)
     verdict["cited_incidents"] = ground_cited_incidents(
         verdict.get("cited_incidents", []), supporting_memories
     )
+    with _memory_cache_lock:
+        if len(_memory_verdict_cache) >= 64:
+            _memory_verdict_cache.clear()
+        _memory_verdict_cache[mem_cache_key] = (
+            time.monotonic(),
+            json.loads(json.dumps(verdict)),
+        )
     return verdict
+
+
+def _build_stateless_response(baseline: Dict[str, Any], signals: List[str]) -> Dict[str, Any]:
+    return {
+        **json.loads(json.dumps(baseline)),
+        "pattern_insight": "",
+        "memory_impact": {
+            "has_impact": False,
+            "impact_label": "Stateless baseline",
+            "assessment_change": "Memory disabled",
+            "score_delta": 0,
+            "baseline_risk_level": baseline["risk_level"],
+            "baseline_risk_score": baseline["risk_score"],
+            "false_alarm_context_count": 0,
+        },
+        "inspector": {
+            "signals_extracted": signals,
+            "recall_latency_ms": 0,
+            "reflect_latency_ms": 0,
+            "memories_matched": 0,
+            "raw_memories": [],
+            "total_retrieved": 0,
+            "relevant_count": 0,
+            "direct_count": 0,
+            "indirect_count": 0,
+            "excluded_count": 0,
+            "false_alarm_count": 0,
+            "unverified_count": 0,
+            "feedback_count": 0,
+            "supporting_incident_ids": [],
+            "false_alarm_matches": [],
+            "recalled_memories": [],
+            "hindsight_status": "disabled",
+            "memory_error": None,
+        },
+    }
 
 
 @app.post("/api/analyze")
@@ -1482,39 +1770,7 @@ def analyze_diff(payload: AnalyzeRequest):
     baseline = run_stateless_assessment(payload.diff_text)
 
     if not payload.use_memory:
-        return {
-            **baseline,
-            "pattern_insight": "",
-            "memory_impact": {
-                "has_impact": False,
-                "impact_label": "Stateless baseline",
-                "assessment_change": "Memory disabled",
-                "score_delta": 0,
-                "baseline_risk_level": baseline["risk_level"],
-                "baseline_risk_score": baseline["risk_score"],
-                "false_alarm_context_count": 0,
-            },
-            "inspector": {
-                "signals_extracted": signals,
-                "recall_latency_ms": 0,
-                "reflect_latency_ms": 0,
-                "memories_matched": 0,
-                "raw_memories": [],
-                "total_retrieved": 0,
-                "relevant_count": 0,
-                "direct_count": 0,
-                "indirect_count": 0,
-                "excluded_count": 0,
-                "false_alarm_count": 0,
-                "unverified_count": 0,
-                "feedback_count": 0,
-                "supporting_incident_ids": [],
-                "false_alarm_matches": [],
-                "recalled_memories": [],
-                "hindsight_status": "disabled",
-                "memory_error": None,
-            },
-        }
+        return _build_stateless_response(baseline, signals)
 
     raw_memories: List[str] = []
     classified_memories: List[Dict[str, Any]] = []
@@ -1692,6 +1948,7 @@ def analyze_diff(payload: AnalyzeRequest):
         **final_verdict,
         "pattern_insight": pattern_insight,
         "memory_impact": memory_impact,
+        "stateless_assessment": _build_stateless_response(baseline, signals),
         "inspector": {
             "signals_extracted": signals,
             "recall_latency_ms": recall_latency_ms,

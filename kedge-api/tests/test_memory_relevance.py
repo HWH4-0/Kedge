@@ -185,9 +185,13 @@ def reset_bank_cache():
         main._initialized_banks.clear()
     with main._baseline_cache_lock:
         main._baseline_cache.clear()
+    main._invalidate_memory_verdict_cache()
     yield
     with main._bank_init_lock:
         main._initialized_banks.clear()
+    with main._baseline_cache_lock:
+        main._baseline_cache.clear()
+    main._invalidate_memory_verdict_cache()
     with main._baseline_cache_lock:
         main._baseline_cache.clear()
 

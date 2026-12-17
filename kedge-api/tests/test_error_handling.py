@@ -5,6 +5,7 @@ import sys
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from groq import APITimeoutError, AuthenticationError, BadRequestError, RateLimitError
 
@@ -15,9 +16,30 @@ if API_DIR not in sys.path:
 import main  # noqa: E402
 
 
-def _mock_httpx_response(status_code: int) -> httpx.Response:
+@pytest.fixture(autouse=True)
+def reset_caches():
+    with main._bank_init_lock:
+        main._initialized_banks.clear()
+    with main._baseline_cache_lock:
+        main._baseline_cache.clear()
+    main._invalidate_memory_verdict_cache()
+    yield
+    with main._bank_init_lock:
+        main._initialized_banks.clear()
+    with main._baseline_cache_lock:
+        main._baseline_cache.clear()
+    main._invalidate_memory_verdict_cache()
+
+
+def _mock_httpx_response(status_code: int, headers=None) -> httpx.Response:
     request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
-    return httpx.Response(status_code=status_code, request=request)
+    return httpx.Response(status_code=status_code, headers=headers or {}, request=request)
+
+
+def _ok_completion(payload: dict):
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(payload)))]
+    )
 
 
 def test_empty_diff_returns_400_json_with_cors_headers():
@@ -55,26 +77,131 @@ def test_missing_groq_key_returns_json_error_with_cors(monkeypatch):
     assert res.headers.get("access-control-allow-origin") in ("*", "https://kedge-ai.vercel.app")
 
 
-def test_groq_rate_limit_returns_429_json_with_cors_and_singleflight_blocks_duplicate(monkeypatch):
+def test_temporary_rpm_rate_limit_retries_with_backoff_and_succeeds(monkeypatch):
+    calls = 0
+    sleeps = []
+
+    class TransientRateLimitGroq:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                raise RateLimitError(
+                    "Rate limit reached for model openai/gpt-oss-120b on requests per minute (RPM): Limit 10, Used 10. Please try again in 1.2s.",
+                    response=_mock_httpx_response(429, headers={"retry-after": "1.2"}),
+                    body={"error": {"message": "Rate limit reached on requests per minute (RPM)."}},
+                )
+            return _ok_completion(
+                {
+                    "risk_level": "LOW",
+                    "risk_score": 12,
+                    "headline": "Safe change",
+                    "explanation": "Recovered after bounded RPM retry.",
+                    "blast_radius": [],
+                    "checklist": ["Run tests"],
+                    "cited_incidents": [],
+                }
+            )
+
+    monkeypatch.setattr(main, "get_groq", lambda: TransientRateLimitGroq())
+    monkeypatch.setattr(main.time, "sleep", lambda s: sleeps.append(s))
+
+    client = TestClient(main.app)
+    res = client.post("/api/analyze", json={"diff_text": "+rpm_test = 1", "use_memory": False})
+    assert res.status_code == 200
+    assert res.json()["risk_score"] == 12
+    assert calls == 3
+    assert sleeps == [1.2, 1.5]
+
+
+def test_daily_quota_exhaustion_does_not_retry_and_returns_clear_429(monkeypatch):
+    calls = 0
+    sleeps = []
+
+    class DailyQuotaGroq:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise RateLimitError(
+                "Rate limit reached for model `openai/gpt-oss-120b` in organization on requests per day (RPD): Limit 100, Used 100, Requested 1. Key gsk_secret123",
+                response=_mock_httpx_response(429, headers={"retry-after": "3600"}),
+                body={"error": {"message": "requests per day (RPD) limit reached"}},
+            )
+
+    monkeypatch.setattr(main, "get_groq", lambda: DailyQuotaGroq())
+    monkeypatch.setattr(main.time, "sleep", lambda s: sleeps.append(s))
+
+    client = TestClient(main.app)
+    res = client.post(
+        "/api/analyze",
+        headers={"Origin": "https://kedge-ai.vercel.app"},
+        json={"diff_text": "+rpd_test = 1", "use_memory": False},
+    )
+    assert res.status_code == 429
+    assert calls == 1
+    assert sleeps == []
+    assert res.headers.get("retry-after") == "3600"
+    assert res.headers.get("access-control-allow-origin") in ("*", "https://kedge-ai.vercel.app")
+    detail = res.json()["detail"]
+    assert "daily quota exhausted" in detail.lower()
+    assert "rpd" in detail.lower()
+    assert "gsk_" not in detail
+
+
+def test_large_retry_after_skips_long_sleep_and_returns_429(monkeypatch):
+    calls = 0
+    sleeps = []
+
+    class LongWaitRateLimitGroq:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise RateLimitError(
+                "Rate limit reached on requests per minute (RPM). Please try again in 30s.",
+                response=_mock_httpx_response(429, headers={"retry-after": "30"}),
+                body={"error": {"message": "requests per minute (RPM)"}},
+            )
+
+    monkeypatch.setattr(main, "get_groq", lambda: LongWaitRateLimitGroq())
+    monkeypatch.setattr(main.time, "sleep", lambda s: sleeps.append(s))
+
+    client = TestClient(main.app)
+    res = client.post("/api/analyze", json={"diff_text": "+wait_test = 1", "use_memory": False})
+    assert res.status_code == 429
+    assert calls == 1
+    assert sleeps == []
+    assert res.headers.get("retry-after") == "30"
+
+
+def test_groq_rate_limit_concurrent_singleflight_shares_failure(monkeypatch):
     call_count = 0
 
-    class RateLimitedGroq:
+    class ConcurrentRateLimitedGroq:
         def __init__(self):
             self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
 
         def _create(self, **kwargs):
             nonlocal call_count
             call_count += 1
-            import time
+            import time as _time
 
-            time.sleep(0.05)
+            _time.sleep(0.05)
             raise RateLimitError(
-                "Rate limit exceeded for key gsk_testsecret123456",
+                "Rate limit reached on requests per day (RPD): Limit 100, Used 100 for key gsk_testsecret123456",
                 response=_mock_httpx_response(429),
                 body={"error": {"message": "Rate limit exceeded"}},
             )
 
-    monkeypatch.setattr(main, "get_groq", lambda: RateLimitedGroq())
+    monkeypatch.setattr(main, "get_groq", lambda: ConcurrentRateLimitedGroq())
     client = TestClient(main.app)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -97,9 +224,139 @@ def test_groq_rate_limit_returns_429_json_with_cors_and_singleflight_blocks_dupl
     for res in (r1, r2):
         assert res.status_code == 429
         detail = res.json()["detail"]
-        assert "rate limit" in detail.lower()
+        assert "daily quota exhausted" in detail.lower()
         assert "gsk_" not in detail
         assert res.headers.get("access-control-allow-origin") in ("*", "https://kedge-ai.vercel.app")
+
+
+def test_single_memory_request_includes_stateless_and_caches_equivalent_runs(monkeypatch):
+    calls = []
+
+    class FakeHindsightWithMatch:
+        def recall(self, bank_id: str, query: str):
+            return SimpleNamespace(
+                results=[
+                    SimpleNamespace(
+                        id="uuid-1",
+                        text="[Incident inc-01 | 14 days ago] KeyError: 'WEBHOOK_SECRET' in backend/auth.py caused 502 outage.",
+                        entities=["backend/auth.py", "WEBHOOK_SECRET"],
+                        scores=SimpleNamespace(final=0.92, reranker=0.95, semantic=0.90, keyword=0.90),
+                        metadata=None,
+                    )
+                ]
+            )
+
+        def reflect(self, bank_id: str, query: str, context=None, budget: str = "low"):
+            return SimpleNamespace(text="Recurring missing WEBHOOK_SECRET check in backend/auth.py.")
+
+        def retain(self, bank_id: str, content: str, metadata=None, **kwargs):
+            return SimpleNamespace(success=True)
+
+        def get_bank_config(self, bank_id: str):
+            return {"bank_id": bank_id}
+
+        def close(self):
+            pass
+
+    class TrackingGroq:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            calls.append(kwargs)
+            is_memory_call = len(calls) % 2 == 0
+            if is_memory_call:
+                return _ok_completion(
+                    {
+                        "risk_level": "HIGH",
+                        "risk_score": 82,
+                        "headline": "Missing WEBHOOK_SECRET risk",
+                        "explanation": "Matches inc-01.",
+                        "blast_radius": ["Render Workers"],
+                        "checklist": ["Verify WEBHOOK_SECRET"],
+                        "cited_incidents": [
+                            {"id": "inc-01", "date": "14 days ago", "title": "Webhook 502", "match_reason": "auth.py"}
+                        ],
+                    }
+                )
+            return _ok_completion(
+                {
+                    "risk_level": "LOW",
+                    "risk_score": 18,
+                    "headline": "Stateless auth check",
+                    "explanation": "Baseline env lookup.",
+                    "blast_radius": [],
+                    "checklist": ["Run unit tests"],
+                    "cited_incidents": [],
+                }
+            )
+
+    monkeypatch.setattr(main, "get_hindsight", lambda: FakeHindsightWithMatch())
+    monkeypatch.setattr(main, "get_groq", lambda: TrackingGroq())
+
+    client = TestClient(main.app)
+    diff = "diff --git a/backend/auth.py b/backend/auth.py\n+secret = os.environ['WEBHOOK_SECRET']"
+    r1 = client.post("/api/analyze", json={"diff_text": diff, "use_memory": True})
+    assert r1.status_code == 200
+    body1 = r1.json()
+    assert body1["risk_score"] == 82
+    assert body1["stateless_assessment"]["risk_score"] == 18
+    assert body1["stateless_assessment"]["inspector"]["hindsight_status"] == "disabled"
+    assert len(calls) == 2
+    assert calls[0]["max_completion_tokens"] == main.MAX_COMPLETION_TOKENS_ANALYZE
+    assert calls[0]["reasoning_effort"] == "low"
+
+    # Identical request hits baseline + memory caches -> 0 extra Groq calls
+    r2 = client.post("/api/analyze", json={"diff_text": diff, "use_memory": True})
+    assert r2.status_code == 200
+    assert r2.json()["risk_score"] == 82
+    assert len(calls) == 2
+
+    # Logging a new incident invalidates memory verdict cache (baseline stays cached -> only 1 new Groq call)
+    log_res = client.post(
+        "/api/incidents",
+        json={
+            "title": "New auth failure",
+            "error_log": "KeyError",
+            "diff_summary": "auth.py",
+            "fix": "Validate env",
+        },
+    )
+    assert log_res.status_code == 200
+    r3 = client.post("/api/analyze", json={"diff_text": diff, "use_memory": True})
+    assert r3.status_code == 200
+    assert len(calls) == 3
+
+
+def test_non_gpt_oss_model_omits_reasoning_effort(monkeypatch):
+    captured = []
+
+    class CaptureModelGroq:
+        def __init__(self):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            captured.append(kwargs)
+            return _ok_completion(
+                {
+                    "risk_level": "LOW",
+                    "risk_score": 10,
+                    "headline": "Safe",
+                    "explanation": "Clean.",
+                    "blast_radius": [],
+                    "checklist": ["Run tests"],
+                    "cited_incidents": [],
+                }
+            )
+
+    monkeypatch.setattr(main, "GROQ_MODEL", "llama-3.3-70b-versatile")
+    monkeypatch.setattr(main, "get_groq", lambda: CaptureModelGroq())
+
+    client = TestClient(main.app)
+    res = client.post("/api/analyze", json={"diff_text": "+x = 1", "use_memory": False})
+    assert res.status_code == 200
+    assert captured[0]["model"] == "llama-3.3-70b-versatile"
+    assert "reasoning_effort" not in captured[0]
 
 
 def test_groq_auth_and_timeout_errors_return_structured_http_with_cors(monkeypatch):

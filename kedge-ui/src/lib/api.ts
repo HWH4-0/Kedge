@@ -78,7 +78,7 @@ function extractSignals(diff: string): string[] {
   return Array.from(signals).slice(0, 6);
 }
 
-function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
+function runMockAnalyzeInner(diffText: string, useMemory: boolean): AnalyzeResponse {
   const lower = diffText.toLowerCase();
   const signals = extractSignals(diffText);
 
@@ -358,6 +358,17 @@ function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
       recalled_memories: [],
     },
   };
+}
+
+export function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
+  const result = runMockAnalyzeInner(diffText, useMemory);
+  if (useMemory) {
+    return {
+      ...result,
+      stateless_assessment: runMockAnalyzeInner(diffText, false),
+    };
+  }
+  return result;
 }
 
 export async function analyzeDiff(
