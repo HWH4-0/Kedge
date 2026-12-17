@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { analyzeDiff, fetchGitHubPR, fetchLocalDiff, fetchMemories, logIncident, seedIncidents } from "@/lib/api";
 import { clearStoredSession, getStoredSession, signOutSession, verifyActiveSession } from "@/lib/auth";
+import { computeMemoryImpact } from "@/lib/memoryImpact";
 import { PRESET_DIFFS } from "@/lib/presets";
 import {
   AnalyzeResponse,
@@ -657,30 +658,16 @@ export default function KedgeDashboard() {
                 const excludedCount = withMemory.inspector.excluded_count ?? 0;
                 const supportingIds = withMemory.inspector.supporting_incident_ids ?? [];
                 const falseAlarmMatches = withMemory.inspector.false_alarm_matches ?? [];
-                const actualDelta = withMemory.risk_score - withoutMemory.risk_score;
-                const levelChanged = withMemory.risk_level !== withoutMemory.risk_level;
-                const hasCitations = withMemory.cited_incidents.length > 0;
-                const hasImpact =
-                  actualDelta !== 0 || levelChanged || (relevantCount > 0 && hasCitations);
-
-                let impactLabel = "No impact";
-                let assessmentChange = "None due to memory";
-                if (hasImpact) {
-                  impactLabel =
-                    actualDelta < 0 && falseAlarmCount > 0 && relevantCount === 0
-                      ? "False-alarm downrank"
-                      : "Memory-influenced";
-                  if (levelChanged) {
-                    assessmentChange = `${actualDelta >= 0 ? `+${actualDelta}` : actualDelta} pts (${withoutMemory.risk_level} → ${withMemory.risk_level})`;
-                  } else if (actualDelta !== 0) {
-                    assessmentChange = `${actualDelta >= 0 ? `+${actualDelta}` : actualDelta} pts`;
-                  } else if (hasCitations) {
-                    assessmentChange = `Cited ${withMemory.cited_incidents
-                      .slice(0, 3)
-                      .map((c) => c.id)
-                      .join(", ")} (score unchanged at ${withMemory.risk_score}/100)`;
-                  }
-                }
+                const { impactLabel, assessmentChange } = computeMemoryImpact(
+                  withoutMemory,
+                  withMemory
+                );
+                const baselineScoreText = Number.isFinite(withoutMemory.risk_score)
+                  ? `${withoutMemory.risk_score}/100`
+                  : "N/A";
+                const memoryScoreText = Number.isFinite(withMemory.risk_score)
+                  ? `${withMemory.risk_score}/100`
+                  : "N/A";
 
                 return (
                   <div className="rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 space-y-1.5 text-xs">
@@ -688,13 +675,13 @@ export default function KedgeDashboard() {
                       <span className="text-zinc-600">
                         Stateless LLM:{" "}
                         <span className="font-mono font-medium text-zinc-800">
-                          {withoutMemory.risk_level} ({withoutMemory.risk_score}/100)
+                          {withoutMemory.risk_level} ({baselineScoreText})
                         </span>
                       </span>
                       <span className="font-medium text-orange-700">
                         Kedge + Hindsight:{" "}
                         <span className="font-mono font-semibold">
-                          {withMemory.risk_level} ({withMemory.risk_score}/100)
+                          {withMemory.risk_level} ({memoryScoreText})
                         </span>{" "}
                         · {relevantCount} incident{relevantCount === 1 ? "" : "s"} of {retrievedCount} retrieved
                         {falseAlarmCount > 0 ? ` · ${falseAlarmCount} false alarm` : ""}

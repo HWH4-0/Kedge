@@ -59,9 +59,9 @@ export interface MemoryImpact {
   has_impact: boolean;
   impact_label: string;
   assessment_change: string;
-  score_delta: number;
-  baseline_risk_level: RiskLevel;
-  baseline_risk_score: number;
+  score_delta: number | null;
+  baseline_risk_level: RiskLevel | null;
+  baseline_risk_score: number | null;
   false_alarm_context_count?: number;
 }
 

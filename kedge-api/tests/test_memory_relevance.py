@@ -380,7 +380,7 @@ def test_fastapi_pr_16972_excludes_unrelated_edge_memories_and_skips_reflect(mon
     assert len(fake_groq.prompts) == 1
     assert data["memory_impact"]["has_impact"] is False
     assert data["memory_impact"]["impact_label"] == "No impact"
-    assert data["memory_impact"]["assessment_change"] == "None due to memory"
+    assert data["memory_impact"]["assessment_change"] == "Score unchanged (10/100)"
     assert data["memory_impact"]["score_delta"] == 0
 
 
@@ -600,7 +600,7 @@ def test_zero_relevant_memories_preserves_stateless_score_exactly(monkeypatch):
     assert assisted["cited_incidents"] == []
     assert assisted["memory_impact"]["has_impact"] is False
     assert assisted["memory_impact"]["impact_label"] == "No impact"
-    assert assisted["memory_impact"]["assessment_change"] == "None due to memory"
+    assert assisted["memory_impact"]["assessment_change"] == "Score unchanged (45/100)"
     assert assisted["memory_impact"]["score_delta"] == 0
     assert len(seq_groq.prompts) == 1
     assert len(fake_hs.reflect_calls) == 0
@@ -685,7 +685,7 @@ def test_hindsight_api_failure_gracefully_falls_back_to_stateless(monkeypatch):
     assert "Hindsight Cloud unreachable" in data["inspector"]["memory_error"]
     assert data["memory_impact"]["has_impact"] is False
     assert data["memory_impact"]["impact_label"] == "No impact"
-    assert data["memory_impact"]["assessment_change"] == "None due to memory"
+    assert data["memory_impact"]["assessment_change"] == "Score unchanged (14/100)"
     assert "stateless analysis only" in data["explanation"].lower()
 
 
@@ -778,7 +778,7 @@ def test_false_alarm_feedback_note_excluded_from_outage_evidence(monkeypatch):
     assert data["cited_incidents"] == []
     assert data["memory_impact"]["has_impact"] is False
     assert data["memory_impact"]["impact_label"] == "No impact"
-    assert data["memory_impact"]["assessment_change"] == "None due to memory"
+    assert data["memory_impact"]["assessment_change"] == "Score unchanged (10/100)"
     assert data["memory_impact"]["score_delta"] == 0
     assert "false alarm" in data["explanation"].lower()
 
@@ -848,8 +848,9 @@ def test_false_alarm_downranks_false_positive_baseline_without_citing_outage(mon
     assert data["risk_score"] == 15
     assert data["cited_incidents"] == []
     assert data["memory_impact"]["has_impact"] is True
-    assert data["memory_impact"]["impact_label"] == "False-alarm downrank"
+    assert data["memory_impact"]["impact_label"] == "Reduced risk"
     assert data["memory_impact"]["score_delta"] == -30
+    assert "Risk reduced by -30 pts" in data["memory_impact"]["assessment_change"]
 
 
 def test_concurrent_stateless_and_memory_requests_share_singleflight_baseline(monkeypatch):
@@ -900,3 +901,131 @@ def test_concurrent_stateless_and_memory_requests_share_singleflight_baseline(mo
     assert call_count == 1
     assert r1["risk_score"] == r2["risk_score"] == 10
     assert r2["memory_impact"]["score_delta"] == 0
+
+
+def test_memory_impact_identical_scores_with_cited_memory_reports_no_impact(monkeypatch):
+    candidates = [
+        make_recall_item(
+            "uuid-cited-same",
+            "[Incident inc-1797535346 | 2 days ago] TypeError during fastapi/encoders.py bytearray serialization.",
+            entities=["fastapi/encoders.py", "jsonable_encoder", "bytearray"],
+            scores={"final": 0.90, "reranker": 0.92, "semantic": 0.88, "keyword": 0.90},
+        )
+    ]
+    fake_hs = FakeHindsight(recall_results=candidates)
+    seq_groq = SequencedGroq(
+        [
+            {
+                "risk_level": "LOW",
+                "risk_score": 10,
+                "headline": "Adds bytearray and memoryview support",
+                "explanation": "Additive encoder update with tests.",
+                "blast_radius": [],
+                "checklist": ["Run parameterized tests"],
+                "cited_incidents": [],
+            },
+            {
+                "risk_level": "LOW",
+                "risk_score": 10,
+                "headline": "Adds bytearray and memoryview support",
+                "explanation": "Retrieved inc-1797535346 for context; score remains 10/100.",
+                "blast_radius": [],
+                "checklist": ["Run parameterized tests"],
+                "cited_incidents": [
+                    {
+                        "id": "inc-1797535346",
+                        "date": "2 days ago",
+                        "title": "FastAPI encoder check",
+                        "match_reason": "fastapi/encoders.py",
+                    }
+                ],
+            },
+        ]
+    )
+    monkeypatch.setattr(main, "get_hindsight", lambda: fake_hs)
+    monkeypatch.setattr(main, "get_groq", lambda: seq_groq)
+
+    client = TestClient(main.app)
+    stateless = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": False}).json()
+    assisted = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": True}).json()
+
+    assert stateless["risk_score"] == 10
+    assert assisted["risk_score"] == 10
+    assert [c["id"] for c in assisted["cited_incidents"]] == ["inc-1797535346"]
+    assert assisted["memory_impact"]["has_impact"] is False
+    assert assisted["memory_impact"]["impact_label"] == "No impact"
+    assert assisted["memory_impact"]["assessment_change"] == "Score unchanged (10/100)"
+    assert assisted["memory_impact"]["score_delta"] == 0
+
+
+def test_memory_impact_increased_and_reduced_and_invalid_scores(monkeypatch):
+    candidates = [
+        make_recall_item(
+            "uuid-inc",
+            "[Incident inc-901 | 5 days ago] fastapi/encoders.py serialization edge case.",
+            entities=["fastapi/encoders.py", "jsonable_encoder"],
+            scores={"final": 0.90, "reranker": 0.91, "semantic": 0.89, "keyword": 0.90},
+        )
+    ]
+    fake_hs = FakeHindsight(recall_results=candidates)
+    seq_groq = SequencedGroq(
+        [
+            {
+                "risk_level": "LOW",
+                "risk_score": 10,
+                "headline": "Stateless low risk",
+                "explanation": "Baseline encoder review.",
+                "blast_radius": [],
+                "checklist": ["Run tests"],
+                "cited_incidents": [],
+            },
+            {
+                "risk_level": "LOW",
+                "risk_score": 15,
+                "headline": "Slight risk bump",
+                "explanation": "Edge case noted in inc-901 (+5 pts).",
+                "blast_radius": [],
+                "checklist": ["Add binary payload test"],
+                "cited_incidents": [
+                    {"id": "inc-901", "date": "5 days ago", "title": "Encoder check", "match_reason": "encoders.py"}
+                ],
+            },
+        ]
+    )
+    monkeypatch.setattr(main, "get_hindsight", lambda: fake_hs)
+    monkeypatch.setattr(main, "get_groq", lambda: seq_groq)
+
+    client = TestClient(main.app)
+    assisted = client.post("/api/analyze", json={"diff_text": FASTAPI_PR_16972_DIFF, "use_memory": True}).json()
+    assert assisted["memory_impact"]["has_impact"] is True
+    assert assisted["memory_impact"]["impact_label"] == "Increased risk"
+    assert assisted["memory_impact"]["score_delta"] == 5
+    assert "Risk increased by +5 pts" in assisted["memory_impact"]["assessment_change"]
+
+    # Unit checks covering all 6 exact cases on compute_memory_impact
+    assert main.compute_memory_impact(10, 10, "LOW", "LOW")["impact_label"] == "No impact"
+    assert main.compute_memory_impact(10, 10, "LOW", "LOW")["assessment_change"] == "Score unchanged (10/100)"
+
+    inc = main.compute_memory_impact(10, 15, "LOW", "LOW")
+    assert inc["impact_label"] == "Increased risk"
+    assert inc["score_delta"] == 5
+    assert "+5" in inc["assessment_change"]
+
+    red = main.compute_memory_impact(45, 15, "MEDIUM", "LOW")
+    assert red["impact_label"] == "Reduced risk"
+    assert red["score_delta"] == -30
+    assert "-30" in red["assessment_change"]
+
+    for bad_a, bad_b in [
+        (None, 10),
+        (10, None),
+        (float("nan"), 10),
+        (10, float("inf")),
+        ("10", 10),
+        (True, 10),
+    ]:
+        unk = main.compute_memory_impact(bad_a, bad_b)
+        assert unk["impact_label"] == "Unknown impact"
+        assert unk["impact_label"] != "No impact"
+        assert unk["score_delta"] is None
+        assert unk["has_impact"] is False

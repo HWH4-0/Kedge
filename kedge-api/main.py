@@ -3,6 +3,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -1097,6 +1098,81 @@ BASE_SCORING_RUBRIC = (
 )
 
 
+def _is_valid_score(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def compute_memory_impact(
+    baseline_score: Any,
+    memory_score: Any,
+    baseline_level: Optional[str] = None,
+    memory_level: Optional[str] = None,
+    false_alarm_context_count: int = 0,
+) -> Dict[str, Any]:
+    """Derive memory impact strictly from the numerical delta between final displayed scores."""
+    valid_baseline = _is_valid_score(baseline_score)
+    valid_memory = _is_valid_score(memory_score)
+
+    if not valid_baseline or not valid_memory:
+        return {
+            "has_impact": False,
+            "impact_label": "Unknown impact",
+            "assessment_change": "Score unavailable",
+            "score_delta": None,
+            "baseline_risk_level": baseline_level,
+            "baseline_risk_score": baseline_score if valid_baseline else None,
+            "false_alarm_context_count": false_alarm_context_count,
+        }
+
+    b_score = int(round(baseline_score)) if float(baseline_score).is_integer() else baseline_score
+    m_score = int(round(memory_score)) if float(memory_score).is_integer() else memory_score
+    score_delta = m_score - b_score
+    if isinstance(score_delta, float) and score_delta.is_integer():
+        score_delta = int(score_delta)
+
+    level_transition = (
+        f" ({baseline_level} → {memory_level})"
+        if baseline_level and memory_level and baseline_level != memory_level
+        else ""
+    )
+
+    if score_delta == 0:
+        return {
+            "has_impact": False,
+            "impact_label": "No impact",
+            "assessment_change": f"Score unchanged ({m_score}/100)",
+            "score_delta": 0,
+            "baseline_risk_level": baseline_level,
+            "baseline_risk_score": b_score,
+            "false_alarm_context_count": false_alarm_context_count,
+        }
+
+    if score_delta > 0:
+        return {
+            "has_impact": True,
+            "impact_label": "Increased risk",
+            "assessment_change": f"Risk increased by +{score_delta} pts{level_transition}",
+            "score_delta": score_delta,
+            "baseline_risk_level": baseline_level,
+            "baseline_risk_score": b_score,
+            "false_alarm_context_count": false_alarm_context_count,
+        }
+
+    return {
+        "has_impact": True,
+        "impact_label": "Reduced risk",
+        "assessment_change": f"Risk reduced by -{abs(score_delta)} pts{level_transition}",
+        "score_delta": score_delta,
+        "baseline_risk_level": baseline_level,
+        "baseline_risk_score": b_score,
+        "false_alarm_context_count": false_alarm_context_count,
+    }
+
+
 def _normalize_verdict(parsed: Dict[str, Any]) -> Dict[str, Any]:
     score = parsed.get("risk_score", 20)
     try:
@@ -1446,28 +1522,6 @@ def analyze_diff(payload: AnalyzeRequest):
             final_verdict["risk_level"] = "LOW"
             final_verdict["risk_score"] = 15
             final_verdict["blast_radius"] = []
-            score_delta = final_verdict["risk_score"] - baseline["risk_score"]
-            memory_impact = {
-                "has_impact": True,
-                "impact_label": "False-alarm downrank",
-                "assessment_change": (
-                    f"{score_delta:+d} pts ({baseline['risk_level']} → LOW via false-alarm feedback{fa_id_text})"
-                ),
-                "score_delta": score_delta,
-                "baseline_risk_level": baseline["risk_level"],
-                "baseline_risk_score": baseline["risk_score"],
-                "false_alarm_context_count": len(false_alarm_matches),
-            }
-        else:
-            memory_impact = {
-                "has_impact": False,
-                "impact_label": "No impact",
-                "assessment_change": "None due to memory",
-                "score_delta": 0,
-                "baseline_risk_level": baseline["risk_level"],
-                "baseline_risk_score": baseline["risk_score"],
-                "false_alarm_context_count": len(false_alarm_matches),
-            }
     else:
         final_verdict = run_memory_grounded_assessment(
             payload.diff_text,
@@ -1475,31 +1529,14 @@ def analyze_diff(payload: AnalyzeRequest):
             supporting_memories,
             pattern_insight,
         )
-        score_delta = final_verdict["risk_score"] - baseline["risk_score"]
-        level_changed = final_verdict["risk_level"] != baseline["risk_level"]
-        has_citations = len(final_verdict["cited_incidents"]) > 0
-        has_impact = level_changed or score_delta != 0 or has_citations
 
-        if level_changed:
-            change_text = (
-                f"{score_delta:+d} pts ({baseline['risk_level']} → {final_verdict['risk_level']})"
-            )
-        elif score_delta != 0:
-            change_text = f"{score_delta:+d} pts"
-        elif has_citations:
-            change_text = f"Cited {', '.join(c['id'] for c in final_verdict['cited_incidents'][:3])} (score unchanged)"
-        else:
-            change_text = "None due to memory"
-
-        memory_impact = {
-            "has_impact": has_impact,
-            "impact_label": "Memory-influenced" if has_impact else "No impact",
-            "assessment_change": change_text,
-            "score_delta": score_delta,
-            "baseline_risk_level": baseline["risk_level"],
-            "baseline_risk_score": baseline["risk_score"],
-            "false_alarm_context_count": len(false_alarm_matches),
-        }
+    memory_impact = compute_memory_impact(
+        baseline.get("risk_score"),
+        final_verdict.get("risk_score"),
+        baseline_level=baseline.get("risk_level"),
+        memory_level=final_verdict.get("risk_level"),
+        false_alarm_context_count=len(false_alarm_matches),
+    )
 
     return {
         **final_verdict,

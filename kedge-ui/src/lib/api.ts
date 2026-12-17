@@ -296,7 +296,7 @@ function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
     memory_impact: {
       has_impact: false,
       impact_label: "No impact",
-      assessment_change: "None due to memory",
+      assessment_change: "Score unchanged (18/100)",
       score_delta: 0,
       baseline_risk_level: "LOW",
       baseline_risk_score: 18,
