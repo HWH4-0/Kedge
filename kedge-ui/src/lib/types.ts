@@ -39,6 +39,7 @@ export interface InspectorData {
   recall_latency_ms: number;
   reflect_latency_ms?: number;
   memories_matched: number;
+  memories_used?: number;
   raw_memories: string[];
   total_retrieved?: number;
   relevant_count?: number;
@@ -49,20 +50,35 @@ export interface InspectorData {
   unverified_count?: number;
   feedback_count?: number;
   supporting_incident_ids?: string[];
+  used_incident_ids?: string[];
   false_alarm_matches?: RecalledMemoryDetail[];
   recalled_memories?: RecalledMemoryDetail[];
   hindsight_status?: string;
   memory_error?: string | null;
 }
 
+export type MemoryInfluenceStatus =
+  | "MEMORY-INFLUENCED"
+  | "MEMORY-RETRIEVED, NO MATERIAL IMPACT"
+  | "NO RELEVANT MEMORY"
+  | "MEMORY UNAVAILABLE"
+  | "STATELESS"
+  | "UNKNOWN";
+
 export interface MemoryImpact {
   has_impact: boolean;
   impact_label: string;
   assessment_change: string;
+  influence_status?: MemoryInfluenceStatus | string;
+  influence_reason?: string;
   score_delta: number | null;
   baseline_risk_level: RiskLevel | null;
   baseline_risk_score: number | null;
   false_alarm_context_count?: number;
+  memories_retrieved_count?: number;
+  memories_relevant_count?: number;
+  memories_used_count?: number;
+  used_incident_ids?: string[];
 }
 
 export interface AnalyzeResponse {

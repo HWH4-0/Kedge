@@ -13,7 +13,7 @@ import {
   seedIncidents,
 } from "@/lib/api";
 import { clearStoredSession, getStoredSession, signOutSession, verifyActiveSession } from "@/lib/auth";
-import { computeMemoryImpact } from "@/lib/memoryImpact";
+import { computeMemoryImpact, formatIncidentId } from "@/lib/memoryImpact";
 import { PRESET_DIFFS } from "@/lib/presets";
 import {
   AnalyzeResponse,
@@ -69,11 +69,13 @@ export default function KedgeDashboard() {
   const [withMemory, setWithMemory] = useState<AnalyzeResponse | null>(null);
   const [checkedItems, setCheckedItems] = useState<Record<number, boolean>>({});
   const [feedbackSent, setFeedbackSent] = useState<"confirmed" | "false_alarm" | null>(null);
+  const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
   const [events, setEvents] = useState<MemoryEvent[]>([]);
   const [memoryTraceStatus, setMemoryTraceStatus] = useState<
     "idle" | "ok" | "degraded" | "error" | "mock"
   >("idle");
   const analyzingRef = useRef(false);
+  const feedbackSubmittingRef = useRef(false);
 
   const resetAuthenticatedState = useCallback(() => {
     setSessionEmail("");
@@ -217,6 +219,8 @@ export default function KedgeDashboard() {
       setIsEditingDiff(false);
       setWithoutMemory(null);
       setWithMemory(null);
+      setCheckedItems({});
+      setFeedbackSent(null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to fetch GitHub PR");
     } finally {
@@ -238,6 +242,8 @@ export default function KedgeDashboard() {
       setIsEditingDiff(false);
       setWithoutMemory(null);
       setWithMemory(null);
+      setCheckedItems({});
+      setFeedbackSent(null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to scan local repo");
     } finally {
@@ -250,6 +256,8 @@ export default function KedgeDashboard() {
     analyzingRef.current = true;
     setLoading(true);
     setErrorMsg(null);
+    setWithoutMemory(null);
+    setWithMemory(null);
     setCheckedItems({});
     setFeedbackSent(null);
     setIsEditingDiff(false);
@@ -423,12 +431,18 @@ export default function KedgeDashboard() {
                 setWithoutMemory(null);
                 setWithMemory(null);
                 setErrorMsg(null);
+                setCheckedItems({});
+                setFeedbackSent(null);
                 setMemoryTraceStatus("idle");
               }}
-              className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-mono text-zinc-600 hover:bg-zinc-50"
-              title="Toggle between offline mock responses and FastAPI backend"
+              className={`rounded-lg border px-2.5 py-1.5 text-xs font-mono transition ${
+                useMock
+                  ? "border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                  : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50"
+              }`}
+              title="Toggle between offline Mock Mode demo data and FastAPI Live API"
             >
-              {useMock ? "Mock" : "Live API"}
+              {useMock ? "Mock Mode" : "Live API"}
             </button>
 
             <button
@@ -508,6 +522,29 @@ export default function KedgeDashboard() {
 
       {/* Centered Single-Column Workspace */}
       <main className="mx-auto w-full max-w-4xl flex-1 px-4 sm:px-6 py-8 flex flex-col gap-6">
+        {useMock && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+            <span>
+              <strong>Mock Mode Active</strong> — displaying offline demonstration scenarios (not live Groq or Hindsight results).
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setUseMock(false);
+                setWithoutMemory(null);
+                setWithMemory(null);
+                setErrorMsg(null);
+                setCheckedItems({});
+                setFeedbackSent(null);
+                setMemoryTraceStatus("idle");
+              }}
+              className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 transition"
+            >
+              Switch to Live API
+            </button>
+          </div>
+        )}
+
         {/* Repo Scar Map Strip (Live from Hindsight) */}
         <div className="rounded-xl border border-zinc-200 bg-white px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -527,7 +564,9 @@ export default function KedgeDashboard() {
               ))
             ) : (
               <span className="text-xs text-zinc-400">
-                Loading Hindsight fault hotspots...
+                {memoryTraceStatus === "error"
+                  ? "Hindsight unavailable — check backend connection"
+                  : "Loading Hindsight fault hotspots..."}
               </span>
             )}
           </div>
@@ -538,7 +577,7 @@ export default function KedgeDashboard() {
 
         {/* Preset Tabs + Primary Action */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-200 pb-0">
-          <div className="flex items-center gap-6">
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
             {PRESET_DIFFS.map((preset) => {
               const active = selectedPresetId === preset.id;
               return (
@@ -612,14 +651,20 @@ export default function KedgeDashboard() {
           {isEditingDiff ? (
             <textarea
               value={diffText}
-              onChange={(e) => setDiffText(e.target.value)}
+              onChange={(e) => {
+                setDiffText(e.target.value);
+                setWithoutMemory(null);
+                setWithMemory(null);
+                setCheckedItems({});
+                setFeedbackSent(null);
+              }}
               rows={10}
               spellCheck={false}
               placeholder="Paste any git diff, vercel.json, or DNS config..."
               className="w-full bg-white p-4 font-mono text-xs leading-relaxed text-zinc-800 focus:outline-none resize-y"
             />
           ) : (
-            <div className="overflow-x-auto py-3 font-mono text-xs leading-6">
+            <div className="max-h-[380px] overflow-x-auto overflow-y-auto py-3 font-mono text-xs leading-6">
               {diffLines.map((line, i) => {
                 const isAdded = line.startsWith("+") && !line.startsWith("+++");
                 const isRemoved = line.startsWith("-") && !line.startsWith("---");
@@ -654,8 +699,33 @@ export default function KedgeDashboard() {
         </div>
 
         {errorMsg && (
-          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
-            {errorMsg}
+          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800 flex flex-wrap items-center justify-between gap-3">
+            <span className="break-words">{errorMsg}</span>
+            {!useMock && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleRunCheck}
+                  disabled={loading || !diffText.trim()}
+                  className="rounded-md border border-red-200 bg-white px-2.5 py-1 text-[11px] font-medium text-red-700 hover:bg-red-100 disabled:opacity-50 transition"
+                >
+                  Retry Check
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUseMock(true);
+                    setErrorMsg(null);
+                    setWithoutMemory(null);
+                    setWithMemory(null);
+                    setMemoryTraceStatus("mock");
+                  }}
+                  className="rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-500 transition"
+                >
+                  Switch to Mock Mode
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -702,67 +772,145 @@ export default function KedgeDashboard() {
           {!activeVerdict ? (
             <div className="py-8 text-center space-y-1">
               <p className="text-sm font-medium text-zinc-700">
-                Ready for pre-flight check
+                {loading ? "Running pre-flight analysis..." : "Ready for pre-flight check"}
               </p>
               <p className="text-xs text-zinc-500">
-                Click <span className="font-medium text-zinc-700">Run Pre-Flight</span>{" "}
-                to compare a stateless LLM review against Hindsight incident memory.
+                {loading ? (
+                  "Comparing stateless baseline against Hindsight incident memory..."
+                ) : (
+                  <>
+                    Click <span className="font-medium text-zinc-700">Run Pre-Flight</span>{" "}
+                    to compare a stateless LLM review against Hindsight incident memory.
+                  </>
+                )}
               </p>
             </div>
           ) : (
             <div className="space-y-4">
               {withoutMemory && withMemory && (() => {
-                const retrievedCount =
-                  withMemory.inspector.total_retrieved ?? withMemory.inspector.memories_matched;
-                const relevantCount =
-                  withMemory.inspector.relevant_count ?? withMemory.inspector.memories_matched;
+                const {
+                  impactLabel,
+                  assessmentChange,
+                  influenceStatus,
+                  influenceReason,
+                  retrievedCount,
+                  relevantCount,
+                  usedCount,
+                  usedIncidentIds,
+                  scoreDelta,
+                } = computeMemoryImpact(withoutMemory, withMemory);
                 const falseAlarmCount = withMemory.inspector.false_alarm_count ?? 0;
                 const unverifiedCount = withMemory.inspector.unverified_count ?? 0;
                 const excludedCount = withMemory.inspector.excluded_count ?? 0;
                 const supportingIds = withMemory.inspector.supporting_incident_ids ?? [];
                 const falseAlarmMatches = withMemory.inspector.false_alarm_matches ?? [];
-                const { impactLabel, assessmentChange } = computeMemoryImpact(
-                  withoutMemory,
-                  withMemory
-                );
                 const baselineScoreText = Number.isFinite(withoutMemory.risk_score)
                   ? `${withoutMemory.risk_score}/100`
                   : "N/A";
                 const memoryScoreText = Number.isFinite(withMemory.risk_score)
                   ? `${withMemory.risk_score}/100`
                   : "N/A";
+                const deltaText =
+                  scoreDelta === null
+                    ? "N/A"
+                    : scoreDelta > 0
+                    ? `+${scoreDelta}`
+                    : `${scoreDelta}`;
+                const statusBadgeStyle =
+                  influenceStatus === "MEMORY-INFLUENCED"
+                    ? "border-orange-200 bg-orange-100 text-orange-800"
+                    : influenceStatus === "MEMORY-RETRIEVED, NO MATERIAL IMPACT"
+                    ? "border-sky-200 bg-sky-100 text-sky-800"
+                    : influenceStatus === "MEMORY UNAVAILABLE"
+                    ? "border-amber-200 bg-amber-100 text-amber-800"
+                    : "border-zinc-200 bg-zinc-200/70 text-zinc-700";
 
                 return (
-                  <div className="rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 space-y-1.5 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-zinc-600">
-                        Stateless LLM:{" "}
-                        <span className="font-mono font-medium text-zinc-800">
-                          {withoutMemory.risk_level} ({baselineScoreText})
+                  <div className="rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-3 space-y-2.5 text-xs">
+                    <div className="grid gap-2.5 sm:grid-cols-2">
+                      <div className="rounded-md border border-zinc-200 bg-white px-3 py-2 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                            Stateless Baseline
+                          </span>
+                          <span className="font-mono font-semibold text-zinc-800">
+                            {withoutMemory.risk_level} ({baselineScoreText})
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-medium text-zinc-800 break-words">
+                          {withoutMemory.headline}
+                        </p>
+                        <p className="text-[11px] text-zinc-500 font-mono break-words">
+                          Signals:{" "}
+                          {withoutMemory.inspector.signals_extracted.slice(0, 4).join(", ") ||
+                            "diff scan"}{" "}
+                          · No memory used
+                        </p>
+                      </div>
+
+                      <div className="rounded-md border border-orange-200 bg-white px-3 py-2 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold uppercase tracking-wider text-orange-700">
+                            With Kedge Memory
+                          </span>
+                          <span className="font-mono font-semibold text-orange-700">
+                            {withMemory.risk_level} ({memoryScoreText})
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-medium text-zinc-800 break-words">
+                          {withMemory.headline}
+                        </p>
+                        <p className="text-[11px] text-zinc-500 font-mono break-words">
+                          {usedIncidentIds.length > 0
+                            ? `Incidents used: ${usedIncidentIds.map(formatIncidentId).join(", ")}`
+                            : supportingIds.length > 0
+                            ? `Relevant IDs: ${supportingIds.map(formatIncidentId).join(", ")}`
+                            : "No material memory influence"}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-600">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${statusBadgeStyle}`}
+                        >
+                          {influenceStatus}
                         </span>
-                      </span>
-                      <span className="font-medium text-orange-700">
-                        Kedge + Hindsight:{" "}
-                        <span className="font-mono font-semibold">
-                          {withMemory.risk_level} ({memoryScoreText})
-                        </span>{" "}
-                        · {relevantCount} incident{relevantCount === 1 ? "" : "s"} of {retrievedCount} retrieved
+                        <span>
+                          Score delta:{" "}
+                          <strong className="font-mono font-medium text-zinc-800">
+                            {deltaText}
+                          </strong>
+                          {" · "}
+                          <strong className="font-medium text-zinc-700">{impactLabel}</strong>
+                          {" · "}
+                          <span>{assessmentChange}</span>
+                        </span>
+                      </div>
+                      <span className="font-mono text-[11px] text-zinc-500">
+                        {retrievedCount} retrieved · {relevantCount} relevant · {usedCount} used
                         {falseAlarmCount > 0 ? ` · ${falseAlarmCount} false alarm` : ""}
                         {unverifiedCount > 0 ? ` · ${unverifiedCount} unverified` : ""}
                         {excludedCount > 0 ? ` · ${excludedCount} excluded` : ""}
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
-                      <span>
-                        Memory impact: <strong className="font-medium text-zinc-700">{impactLabel}</strong>
-                        {" · "}Assessment change: <strong className="font-medium text-zinc-700">{assessmentChange}</strong>
-                      </span>
-                      {supportingIds.length > 0 && (
-                        <span className="font-mono text-zinc-700">
-                          Confirmed Incident IDs: {supportingIds.join(", ")}
-                        </span>
-                      )}
-                    </div>
+                    <p className="text-[11px] text-zinc-600 leading-relaxed">
+                      {influenceReason}
+                    </p>
+                    {(usedIncidentIds.length > 0 || supportingIds.length > 0) && (
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-zinc-700">
+                        {usedIncidentIds.length > 0 && (
+                          <span>
+                            Used Incident IDs: {usedIncidentIds.map(formatIncidentId).join(", ")}
+                          </span>
+                        )}
+                        {supportingIds.length > 0 && (
+                          <span className="text-zinc-500">
+                            Relevant IDs: {supportingIds.map(formatIncidentId).join(", ")}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     {falseAlarmMatches.length > 0 && relevantCount === 0 && (
                       <div className="text-[11px] text-sky-800 bg-sky-50 border border-sky-200 rounded px-2.5 py-1.5">
                         False-alarm context: {falseAlarmMatches
@@ -849,9 +997,10 @@ export default function KedgeDashboard() {
                   {activeVerdict.cited_incidents.map((inc) => (
                     <span
                       key={inc.id}
+                      title={inc.id}
                       className="inline-flex items-center rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700"
                     >
-                      Cited: {inc.title} (#{inc.id} · {inc.date})
+                      Cited: {inc.title} (#{formatIncidentId(inc.id)} · {inc.date})
                     </span>
                   ))}
                 </div>
@@ -872,8 +1021,11 @@ export default function KedgeDashboard() {
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
+                        disabled={feedbackSubmitting}
                         onClick={async () => {
-                          setFeedbackSent("confirmed");
+                          if (feedbackSubmittingRef.current || feedbackSent) return;
+                          feedbackSubmittingRef.current = true;
+                          setFeedbackSubmitting(true);
                           try {
                             const res = await logIncident(
                               {
@@ -885,6 +1037,7 @@ export default function KedgeDashboard() {
                               },
                               useMock
                             );
+                            setFeedbackSent("confirmed");
                             setSeededCount((c) => c + 1);
                             setEvents((prev) => [
                               {
@@ -896,18 +1049,28 @@ export default function KedgeDashboard() {
                               },
                               ...prev.slice(0, 14),
                             ]);
-                          } catch {
-                            // Keep UI responsive even if feedback retain fails
+                          } catch (err) {
+                            setErrorMsg(
+                              err instanceof Error
+                                ? `Failed to record feedback: ${err.message}`
+                                : "Failed to record feedback."
+                            );
+                          } finally {
+                            feedbackSubmittingRef.current = false;
+                            setFeedbackSubmitting(false);
                           }
                         }}
-                        className="rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50"
+                        className="rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
                       >
-                        Caught Real Issue
+                        {feedbackSubmitting ? "Saving..." : "Caught Real Issue"}
                       </button>
                       <button
                         type="button"
+                        disabled={feedbackSubmitting}
                         onClick={async () => {
-                          setFeedbackSent("false_alarm");
+                          if (feedbackSubmittingRef.current || feedbackSent) return;
+                          feedbackSubmittingRef.current = true;
+                          setFeedbackSubmitting(true);
                           try {
                             const res = await logIncident(
                               {
@@ -919,6 +1082,7 @@ export default function KedgeDashboard() {
                               },
                               useMock
                             );
+                            setFeedbackSent("false_alarm");
                             setSeededCount((c) => c + 1);
                             setEvents((prev) => [
                               {
@@ -930,13 +1094,20 @@ export default function KedgeDashboard() {
                               },
                               ...prev.slice(0, 14),
                             ]);
-                          } catch {
-                            // Keep UI responsive even if feedback retain fails
+                          } catch (err) {
+                            setErrorMsg(
+                              err instanceof Error
+                                ? `Failed to record false-alarm feedback: ${err.message}`
+                                : "Failed to record false-alarm feedback."
+                            );
+                          } finally {
+                            feedbackSubmittingRef.current = false;
+                            setFeedbackSubmitting(false);
                           }
                         }}
-                        className="rounded-md px-2.5 py-1 text-xs text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800"
+                        className="rounded-md px-2.5 py-1 text-xs text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-50"
                       >
-                        False Alarm
+                        {feedbackSubmitting ? "Saving..." : "False Alarm"}
                       </button>
                     </div>
                   )}
@@ -958,8 +1129,10 @@ export default function KedgeDashboard() {
         recalledMemories={withMemory?.inspector.recalled_memories || []}
         totalRetrieved={withMemory?.inspector.total_retrieved}
         relevantCount={withMemory?.inspector.relevant_count}
+        usedCount={withMemory?.inspector.memories_used}
         excludedCount={withMemory?.inspector.excluded_count}
         supportingIncidentIds={withMemory?.inspector.supporting_incident_ids || []}
+        usedIncidentIds={withMemory?.inspector.used_incident_ids || []}
         falseAlarmCount={withMemory?.inspector.false_alarm_count}
         unverifiedCount={withMemory?.inspector.unverified_count}
         falseAlarmMatches={withMemory?.inspector.false_alarm_matches || []}

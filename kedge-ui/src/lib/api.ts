@@ -21,6 +21,25 @@ export class ApiRequestError extends Error {
   }
 }
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 15000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function parseJsonResponse<T>(res: Response, fallbackError: string): Promise<T> {
   if (!res.ok) {
     let detail = "";
@@ -363,9 +382,56 @@ function runMockAnalyzeInner(diffText: string, useMemory: boolean): AnalyzeRespo
 export function runMockAnalyze(diffText: string, useMemory: boolean): AnalyzeResponse {
   const result = runMockAnalyzeInner(diffText, useMemory);
   if (useMemory) {
+    const baseline = runMockAnalyzeInner(diffText, false);
+    const usedIds = result.cited_incidents.map((c) => c.id);
+    const scoreDelta = result.risk_score - baseline.risk_score;
+    const levelChanged = result.risk_level !== baseline.risk_level;
+    const relevantCount = result.inspector.relevant_count ?? result.inspector.memories_matched;
+    const retrievedCount = result.inspector.total_retrieved ?? result.inspector.memories_matched;
+    const hasInfluence = relevantCount > 0 && usedIds.length > 0 && (scoreDelta !== 0 || levelChanged);
+    const levelTransition = levelChanged ? ` (${baseline.risk_level} → ${result.risk_level})` : "";
+
     return {
       ...result,
-      stateless_assessment: runMockAnalyzeInner(diffText, false),
+      inspector: {
+        ...result.inspector,
+        memories_used: usedIds.length,
+        used_incident_ids: usedIds,
+        hindsight_status: "ok",
+      },
+      memory_impact: {
+        has_impact: hasInfluence,
+        impact_label:
+          scoreDelta > 0
+            ? "Increased risk"
+            : scoreDelta < 0
+            ? "Reduced risk"
+            : "No impact",
+        assessment_change:
+          scoreDelta > 0
+            ? `Risk increased by +${scoreDelta} pts${levelTransition}`
+            : scoreDelta < 0
+            ? `Risk reduced by -${Math.abs(scoreDelta)} pts${levelTransition}`
+            : `Score unchanged (${result.risk_score}/100)`,
+        influence_status: hasInfluence
+          ? "MEMORY-INFLUENCED"
+          : relevantCount > 0
+          ? "MEMORY-RETRIEVED, NO MATERIAL IMPACT"
+          : "NO RELEVANT MEMORY",
+        influence_reason: hasInfluence
+          ? `Relevant mock incident evidence (${usedIds.join(", ")}) adjusted risk score by ${scoreDelta >= 0 ? `+${scoreDelta}` : scoreDelta} pts${levelTransition}.`
+          : relevantCount > 0
+          ? "Historical incident evidence was retrieved, but it did not provide sufficient additional risk evidence to change the baseline score."
+          : "No relevant historical incident evidence matched this PR; baseline score preserved.",
+        score_delta: scoreDelta,
+        baseline_risk_level: baseline.risk_level,
+        baseline_risk_score: baseline.risk_score,
+        memories_retrieved_count: retrievedCount,
+        memories_relevant_count: relevantCount,
+        memories_used_count: usedIds.length,
+        used_incident_ids: usedIds,
+      },
+      stateless_assessment: baseline,
     };
   }
   return result;
@@ -381,11 +447,15 @@ export async function analyzeDiff(
     return runMockAnalyze(diffText, useMemory);
   }
 
-  const res = await fetch(`${API_BASE}/api/analyze`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ diff_text: diffText, use_memory: useMemory }),
-  });
+  const res = await fetchWithTimeout(
+    `${API_BASE}/api/analyze`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ diff_text: diffText, use_memory: useMemory }),
+    },
+    40000
+  );
 
   return parseJsonResponse<AnalyzeResponse>(res, "Analyze failed");
 }
@@ -393,10 +463,14 @@ export async function analyzeDiff(
 export async function seedIncidents(useMock: boolean): Promise<SeedResponse> {
   if (useMock) {
     await new Promise((r) => setTimeout(r, 350));
-    return { seeded: 5 };
+    return { seeded: 10 };
   }
 
-  const res = await fetch(`${API_BASE}/api/seed`, { method: "POST" });
+  const res = await fetchWithTimeout(
+    `${API_BASE}/api/seed`,
+    { method: "POST" },
+    25000
+  );
   return parseJsonResponse<SeedResponse>(res, "Seed failed");
 }
 
@@ -410,11 +484,15 @@ export async function logIncident(
     return { status: "retained", latency_ms: 108 };
   }
 
-  const res = await fetch(`${API_BASE}/api/incidents`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(incident),
-  });
+  const res = await fetchWithTimeout(
+    `${API_BASE}/api/incidents`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(incident),
+    },
+    20000
+  );
   return parseJsonResponse<IncidentResponse>(res, "Log incident failed");
 }
 
@@ -425,11 +503,15 @@ export async function fetchGitHubPR(
   if (useMock) {
     throw new Error("Switch to Live API mode to fetch live GitHub PR diffs");
   }
-  const res = await fetch(`${API_BASE}/api/fetch-pr`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ pr_url: prUrl }),
-  });
+  const res = await fetchWithTimeout(
+    `${API_BASE}/api/fetch-pr`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pr_url: prUrl }),
+    },
+    18000
+  );
   return parseJsonResponse<{ diff_text: string; title: string }>(
     res,
     "Failed to fetch PR"
@@ -448,7 +530,7 @@ export async function fetchMemories(useMock: boolean): Promise<MemoriesResponse>
       })),
     };
   }
-  const res = await fetch(`${API_BASE}/api/memories`);
+  const res = await fetchWithTimeout(`${API_BASE}/api/memories`, {}, 15000);
   return parseJsonResponse<MemoriesResponse>(res, "Failed to load memories");
 }
 
@@ -466,11 +548,15 @@ export async function parseRawIncident(
       fix: "Add startup validation and verify environment config in staging",
     };
   }
-  const res = await fetch(`${API_BASE}/api/parse-incident`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ raw_log: rawLog }),
-  });
+  const res = await fetchWithTimeout(
+    `${API_BASE}/api/parse-incident`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ raw_log: rawLog }),
+    },
+    25000
+  );
   return parseJsonResponse<IncidentInput>(res, "Auto-extract failed");
 }
 
@@ -480,7 +566,7 @@ export async function fetchLocalDiff(
   if (useMock) {
     throw new Error("Switch to Live API mode to scan local git diff");
   }
-  const res = await fetch(`${API_BASE}/api/local-diff`);
+  const res = await fetchWithTimeout(`${API_BASE}/api/local-diff`, {}, 15000);
   return parseJsonResponse<{ diff_text: string; source: string }>(
     res,
     "Failed to read local diff"

@@ -1,5 +1,6 @@
 "use client";
 
+import { formatIncidentId } from "@/lib/memoryImpact";
 import { MemoryEvent, RecalledMemoryDetail, RetainedMemoryItem } from "@/lib/types";
 
 interface MemoryInspectorProps {
@@ -13,8 +14,10 @@ interface MemoryInspectorProps {
   recalledMemories?: RecalledMemoryDetail[];
   totalRetrieved?: number;
   relevantCount?: number;
+  usedCount?: number;
   excludedCount?: number;
   supportingIncidentIds?: string[];
+  usedIncidentIds?: string[];
   falseAlarmCount?: number;
   unverifiedCount?: number;
   falseAlarmMatches?: RecalledMemoryDetail[];
@@ -34,8 +37,10 @@ export function MemoryInspector({
   recalledMemories = [],
   totalRetrieved,
   relevantCount,
+  usedCount,
   excludedCount,
   supportingIncidentIds = [],
+  usedIncidentIds = [],
   falseAlarmCount = 0,
   unverifiedCount = 0,
   falseAlarmMatches = [],
@@ -71,6 +76,7 @@ export function MemoryInspector({
             m.record_type !== "false_alarm"
         ).length
       : 0);
+  const usedTotal = usedCount ?? usedIncidentIds.length;
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/20 backdrop-blur-[1px]">
@@ -79,7 +85,15 @@ export function MemoryInspector({
         {/* Header */}
         <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-4">
           <div className="flex items-center gap-2.5">
-            <span className="h-2 w-2 rounded-full bg-emerald-600" />
+            <span
+              className={`h-2 w-2 rounded-full ${
+                hindsightStatus === "unavailable"
+                  ? "bg-amber-500"
+                  : hindsightStatus === "ok"
+                  ? "bg-emerald-600"
+                  : "bg-zinc-400"
+              }`}
+            />
             <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-900">
               Hindsight Memory Trace
             </h2>
@@ -134,7 +148,7 @@ export function MemoryInspector({
                     Recall Relevance & Filtering
                   </span>
                   <span className="text-[11px] font-mono text-zinc-500">
-                    {retrievedTotal} retrieved · {relevantTotal} incident{relevantTotal === 1 ? "" : "s"} · {falseAlarmTotal} false alarm{falseAlarmTotal === 1 ? "" : "s"} · {excludedTotal} excluded
+                    {retrievedTotal} retrieved · {relevantTotal} relevant · {usedTotal} used · {falseAlarmTotal} false alarm{falseAlarmTotal === 1 ? "" : "s"} · {excludedTotal} excluded
                     {unverifiedTotal > 0 ? ` · ${unverifiedTotal} unverified` : ""}
                   </span>
                 </div>
@@ -165,9 +179,10 @@ export function MemoryInspector({
                     {supportingIncidentIds.map((id) => (
                       <span
                         key={id}
+                        title={id}
                         className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-emerald-800"
                       >
-                        {id}
+                        {formatIncidentId(id)}
                       </span>
                     ))}
                   </div>

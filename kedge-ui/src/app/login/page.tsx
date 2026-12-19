@@ -117,7 +117,7 @@ export default function LoginPage() {
 
           <div className="border-t border-zinc-200 pt-4 text-center">
             <p className="text-[11px] text-zinc-500">
-              Pre-configured with demo workspace <span className="font-mono text-zinc-700">prod-core</span> and 5 seeded outages.
+              Pre-configured with demo workspace <span className="font-mono text-zinc-700">prod-core</span> and 10 seeded outages.
             </p>
           </div>
         </div>

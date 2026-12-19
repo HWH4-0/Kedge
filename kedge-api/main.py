@@ -33,6 +33,7 @@ from pydantic import BaseModel
 
 from seed_data import SEED_INCIDENTS, format_incident_memory
 
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 load_dotenv()
 
 logger = logging.getLogger("kedge.hindsight")
@@ -42,7 +43,7 @@ HINDSIGHT_BASE_URL = (
     os.getenv("HINDSIGHT_BASE_URL") or "https://api.hindsight.vectorize.io"
 ).strip().rstrip("/")
 HINDSIGHT_BANK_ID = (os.getenv("HINDSIGHT_BANK_ID") or "prod-core").strip()
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = (os.getenv("GROQ_MODEL") or "openai/gpt-oss-120b").strip()
 GROQ_FALLBACK_MODELS = [
     m.strip() for m in os.getenv("GROQ_FALLBACK_MODELS", "").split(",") if m.strip()
@@ -106,7 +107,7 @@ async def catch_unhandled_exceptions(request: Request, call_next: Callable[..., 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -390,6 +391,63 @@ GENERIC_STOPWORDS = {
     "pytest",
     "parametrize",
     "mark",
+    "get",
+    "set",
+    "run",
+    "call",
+    "send",
+    "read",
+    "write",
+    "load",
+    "dump",
+    "save",
+    "open",
+    "close",
+    "check",
+    "build",
+    "parse",
+    "clean",
+    "clear",
+    "reset",
+    "start",
+    "stop",
+    "init",
+    "__init__",
+    "__repr__",
+    "__str__",
+    "help",
+    "info",
+    "warn",
+    "debug",
+    "wrap",
+    "merge",
+    "split",
+    "apply",
+    "fetch",
+    "create",
+    "delete",
+    "remove",
+    "insert",
+    "select",
+    "filter",
+    "match",
+    "count",
+    "format",
+    "handle",
+    "process",
+    "setup",
+    "teardown",
+    "option",
+    "command",
+    "group",
+    "context",
+    "echo",
+    "style",
+    "click",
+    "version",
+    "callback",
+    "argument",
+    "result",
 }
 
 FAILURE_DOMAINS: Dict[str, Tuple[str, str, str]] = {
@@ -399,8 +457,8 @@ FAILURE_DOMAINS: Dict[str, Tuple[str, str, str]] = {
         "missing or unvalidated environment secrets",
     ),
     "dns_spf": (
-        r"(?:\bv=spf1\b|\bspf\b|\bzoho\b|\bmailgun\b|\bTXT\b|\bcloudflare_record\b|\bdns\b)",
-        r"(?:\bspf\b|\bTXT\b|\bzoho\b|\bmailgun\b|550\s*5\.7\.26|\bdns\b|root\s+TXT)",
+        r"(?:\bv=spf1\b|\bspf\b|\bzoho\b|\bmailgun\b|(?<!\.)(?-i:TXT)\b|\btxt\s+record\b|\bcloudflare_record\b|\bdns\b)",
+        r"(?:\bspf\b|(?<!\.)(?-i:TXT)\b|\btxt\s+record\b|\bzoho\b|\bmailgun\b|550\s*5\.7\.26|\bdns\b|root\s+TXT)",
         "DNS / SPF TXT record configuration",
     ),
     "serverless_edge": (
@@ -424,7 +482,7 @@ FAILURE_DOMAINS: Dict[str, Tuple[str, str, str]] = {
         "SQL DDL table locking during migrations",
     ),
     "http_timeout": (
-        r"(?:requests\.(?:get|post|put|delete|patch)\(|httpx\.(?:get|post|put|Client|AsyncClient)|timeout\s*=)",
+        r"(?:requests\.(?:get|post|put|delete|patch)\(|httpx\.(?:get|post|put|Client|AsyncClient)|aiohttp\.ClientSession)",
         r"(?:WorkerTimeout|WORKER\s+TIMEOUT|without\s+(?:explicit\s+)?timeout|requests\.(?:get|post)|httpx)",
         "unbounded outbound HTTP timeouts",
     ),
@@ -451,7 +509,7 @@ HIGH_SPECIFICITY_TOKENS = (
     "zoho",
     "mailgun",
     "cloudflare",
-    "txt",
+    "cloudflare_record",
     "vercel.json",
     "maxduration",
     "edge",
@@ -544,7 +602,7 @@ def extract_diff_context(diff_text: str) -> Dict[str, Any]:
                     add_unique(signals, seen_signals, node.name)
                     low = node.name.lower()
                     if low not in GENERIC_STOPWORDS and len(low) >= 3:
-                        if low.startswith("test_"):
+                        if low.startswith("test_") or (len(low) < 6 and "_" not in low):
                             add_unique(secondary_anchors, seen_secondary, low)
                         else:
                             add_unique(strong_anchors, seen_strong, low)
@@ -629,14 +687,14 @@ def extract_incident_id(text: str, metadata: Optional[Dict[str, Any]] = None) ->
 
 
 def extract_hindsight_scores(item: Any) -> Tuple[Optional[float], Optional[Dict[str, float]]]:
-    """Extract genuine Hindsight recall scores if provided; never fabricate scores."""
+    """Extract genuine Hindsight recall scores if provided; reject non-finite or boolean values."""
     scores_obj = getattr(item, "scores", None)
     if scores_obj is None:
         return None, None
     breakdown: Dict[str, float] = {}
     for field in ("final", "reranker", "semantic", "keyword"):
-        val = getattr(scores_obj, field, None)
-        if isinstance(val, (int, float)):
+        val = scores_obj.get(field) if isinstance(scores_obj, dict) else getattr(scores_obj, field, None)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
             breakdown[field] = round(float(val), 4)
     if not breakdown:
         return None, None
@@ -730,15 +788,17 @@ def classify_memory_relevance(
         if d in FAILURE_DOMAINS and re.search(FAILURE_DOMAINS[d][1], text, re.I)
     ]
 
+    has_sufficient_confidence = reranker_score is None or reranker_score >= 0.20
+
     if (
         len(matched_strong) >= 2
-        or (len(matched_strong) >= 1 and len(shared_domains) >= 1)
+        or (len(matched_strong) >= 1 and len(shared_domains) >= 1 and has_sufficient_confidence)
         or (len(matched_strong) >= 1 and reranker_score is not None and reranker_score >= 0.55)
     ):
         relevance = "direct"
     elif (
-        len(shared_domains) >= 1
-        or len(matched_strong) >= 1
+        (len(shared_domains) >= 1 and has_sufficient_confidence)
+        or (len(matched_strong) >= 1 and has_sufficient_confidence)
         or (len(matched_secondary) >= 1 and reranker_score is not None and reranker_score >= 0.5)
     ):
         relevance = "indirect"
@@ -873,33 +933,83 @@ def select_false_alarm_matches(
     return selected
 
 
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I
+)
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9_]{4,}", (text or "").lower())
+        if tok not in GENERIC_STOPWORDS and tok not in {"incident", "title", "error", "verified"}
+    }
+
+
 def ground_cited_incidents(
     raw_citations: Any,
     supporting_memories: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Keep only cited incidents whose ID matches a supporting relevant memory."""
+    """Keep only cited incidents matching supporting memories, preferring inc-* IDs and deduplicating UUID chunks."""
     if not isinstance(raw_citations, list) or not supporting_memories:
         return []
-    allowed_ids = set()
-    for mem in supporting_memories:
-        if mem.get("incident_id"):
-            allowed_ids.add(mem["incident_id"].lower())
-        if mem.get("memory_id"):
-            allowed_ids.add(mem["memory_id"].lower())
 
-    grounded: List[Dict[str, Any]] = []
-    seen_ids = set()
+    id_to_mem: Dict[str, Dict[str, Any]] = {}
+    for mem in supporting_memories:
+        inc_id = str(mem.get("incident_id") or "").strip()
+        mem_id = str(mem.get("memory_id") or "").strip()
+        if inc_id:
+            id_to_mem[inc_id.lower()] = mem
+        if mem_id and mem_id.lower() not in id_to_mem:
+            id_to_mem[mem_id.lower()] = mem
+
+    normalized_items: List[Tuple[bool, Dict[str, Any], Dict[str, Any]]] = []
     for item in raw_citations:
         if not isinstance(item, dict):
             continue
-        cid = str(item.get("id", "")).strip()
-        if not cid:
+        raw_id = str(item.get("id", "")).strip()
+        if not raw_id:
             continue
-        cid_norm = cid.lower()
-        if cid_norm not in allowed_ids or cid_norm in seen_ids:
+        mem = id_to_mem.get(raw_id.lower())
+        if mem is None:
             continue
+        preferred_id = str(mem.get("incident_id") or "").strip() or raw_id
+        entry = dict(item)
+        if preferred_id != raw_id and str(mem.get("memory_id") or "").strip():
+            entry["source_memory_id"] = str(mem.get("memory_id"))
+        entry["id"] = preferred_id
+        is_raw_uuid = bool(_UUID_RE.match(preferred_id))
+        normalized_items.append((is_raw_uuid, entry, mem))
+
+    # Process human-readable incident IDs (inc-*) before fallback raw UUID chunks
+    normalized_items.sort(key=lambda pair: pair[0])
+
+    grounded: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_titles: set[str] = set()
+    inc_token_sets: List[set[str]] = []
+
+    for is_raw_uuid, entry, mem in normalized_items:
+        cid_norm = entry["id"].lower()
+        title_norm = re.sub(r"[^a-z0-9]+", " ", str(entry.get("title", "")).lower()).strip()
+        if cid_norm in seen_ids:
+            continue
+        if title_norm and title_norm in seen_titles:
+            continue
+
+        mem_tokens = _content_tokens(f"{mem.get('text', '')} {entry.get('title', '')} {entry.get('match_reason', '')}")
+        if is_raw_uuid and inc_token_sets:
+            # Suppress raw-UUID chunk duplicates representing an already-cited human-readable incident
+            if any(len(mem_tokens & inc_toks) >= 2 for inc_toks in inc_token_sets):
+                continue
+
         seen_ids.add(cid_norm)
-        grounded.append(item)
+        if title_norm:
+            seen_titles.add(title_norm)
+        if not is_raw_uuid:
+            inc_token_sets.append(mem_tokens)
+        grounded.append(entry)
+
     return grounded
 
 
@@ -1489,20 +1599,42 @@ def compute_memory_impact(
     baseline_level: Optional[str] = None,
     memory_level: Optional[str] = None,
     false_alarm_context_count: int = 0,
+    *,
+    hindsight_status: str = "ok",
+    total_retrieved: int = 0,
+    relevant_count: int = 0,
+    memories_used: int = 0,
+    used_incident_ids: Optional[List[str]] = None,
+    false_alarm_downrank_used: bool = False,
 ) -> Dict[str, Any]:
-    """Derive memory impact strictly from the numerical delta between final displayed scores."""
+    """Derive memory impact and 4-state influence status from verified evidence and score delta."""
     valid_baseline = _is_valid_score(baseline_score)
     valid_memory = _is_valid_score(memory_score)
+    used_ids = list(used_incident_ids or [])
 
     if not valid_baseline or not valid_memory:
+        status = (
+            "MEMORY UNAVAILABLE" if hindsight_status == "unavailable" else "UNKNOWN"
+        )
+        reason = (
+            "Hindsight memory service was unavailable and a risk score was missing."
+            if hindsight_status == "unavailable"
+            else "One or more risk scores were unavailable, so memory impact could not be computed."
+        )
         return {
             "has_impact": False,
             "impact_label": "Unknown impact",
             "assessment_change": "Score unavailable",
+            "influence_status": status,
+            "influence_reason": reason,
             "score_delta": None,
             "baseline_risk_level": baseline_level,
             "baseline_risk_score": baseline_score if valid_baseline else None,
             "false_alarm_context_count": false_alarm_context_count,
+            "memories_retrieved_count": total_retrieved,
+            "memories_relevant_count": relevant_count,
+            "memories_used_count": memories_used,
+            "used_incident_ids": used_ids,
         }
 
     b_score = int(round(baseline_score)) if float(baseline_score).is_integer() else baseline_score
@@ -1511,62 +1643,173 @@ def compute_memory_impact(
     if isinstance(score_delta, float) and score_delta.is_integer():
         score_delta = int(score_delta)
 
+    level_changed = bool(baseline_level and memory_level and baseline_level != memory_level)
     level_transition = (
-        f" ({baseline_level} → {memory_level})"
-        if baseline_level and memory_level and baseline_level != memory_level
-        else ""
+        f" ({baseline_level} → {memory_level})" if level_changed else ""
+    )
+    ids_label = ", ".join(used_ids) if used_ids else "retrieved historical evidence"
+
+    score_impact_label = (
+        "Increased risk"
+        if score_delta > 0
+        else "Reduced risk"
+        if score_delta < 0
+        else "No impact"
+    )
+    score_change_text = (
+        f"Risk increased by +{score_delta} pts{level_transition}"
+        if score_delta > 0
+        else f"Risk reduced by -{abs(score_delta)} pts{level_transition}"
+        if score_delta < 0
+        else f"Score unchanged ({m_score}/100)"
     )
 
-    if score_delta == 0:
+    if hindsight_status == "unavailable":
         return {
             "has_impact": False,
-            "impact_label": "No impact",
-            "assessment_change": f"Score unchanged ({m_score}/100)",
-            "score_delta": 0,
-            "baseline_risk_level": baseline_level,
-            "baseline_risk_score": b_score,
-            "false_alarm_context_count": false_alarm_context_count,
-        }
-
-    if score_delta > 0:
-        return {
-            "has_impact": True,
-            "impact_label": "Increased risk",
-            "assessment_change": f"Risk increased by +{score_delta} pts{level_transition}",
+            "impact_label": score_impact_label,
+            "assessment_change": score_change_text,
+            "influence_status": "MEMORY UNAVAILABLE",
+            "influence_reason": (
+                "Hindsight memory service was unavailable, so this verdict reflects stateless code analysis only."
+            ),
             "score_delta": score_delta,
             "baseline_risk_level": baseline_level,
             "baseline_risk_score": b_score,
             "false_alarm_context_count": false_alarm_context_count,
+            "memories_retrieved_count": total_retrieved,
+            "memories_relevant_count": 0,
+            "memories_used_count": 0,
+            "used_incident_ids": [],
         }
 
+    material_evidence_used = (
+        (relevant_count > 0 or false_alarm_downrank_used)
+        and memories_used > 0
+        and (score_delta != 0 or level_changed)
+    )
+
+    if material_evidence_used:
+        if score_delta > 0:
+            reason = (
+                f"Relevant historical incident evidence ({ids_label}) increased the risk score by +{score_delta} pts{level_transition}."
+            )
+        elif score_delta < 0:
+            reason = (
+                f"Direct false-alarm feedback ({ids_label}) reduced the false-positive risk score by -{abs(score_delta)} pts{level_transition}."
+                if false_alarm_downrank_used
+                else f"Relevant historical evidence ({ids_label}) reduced the risk score by -{abs(score_delta)} pts{level_transition}."
+            )
+        else:
+            reason = (
+                f"Relevant historical evidence ({ids_label}) changed the risk category{level_transition}."
+            )
+        return {
+            "has_impact": True,
+            "impact_label": score_impact_label,
+            "assessment_change": score_change_text,
+            "influence_status": "MEMORY-INFLUENCED",
+            "influence_reason": reason,
+            "score_delta": score_delta,
+            "baseline_risk_level": baseline_level,
+            "baseline_risk_score": b_score,
+            "false_alarm_context_count": false_alarm_context_count,
+            "memories_retrieved_count": total_retrieved,
+            "memories_relevant_count": relevant_count,
+            "memories_used_count": memories_used,
+            "used_incident_ids": used_ids,
+        }
+
+    if relevant_count > 0 or false_alarm_context_count > 0:
+        if relevant_count > 0 and memories_used == 0:
+            reason = (
+                "Historical incident evidence was retrieved, but it was not cited as actionable risk evidence; the baseline score was preserved."
+            )
+        elif false_alarm_context_count > 0 and relevant_count == 0:
+            reason = (
+                "Similar historical false-alarm feedback was retrieved, and no confirmed incident evidence changed the baseline score."
+            )
+        else:
+            reason = (
+                "Historical incident evidence was retrieved, but it did not provide sufficient additional risk evidence to change the baseline score."
+            )
+        return {
+            "has_impact": False,
+            "impact_label": score_impact_label,
+            "assessment_change": score_change_text,
+            "influence_status": "MEMORY-RETRIEVED, NO MATERIAL IMPACT",
+            "influence_reason": reason,
+            "score_delta": score_delta,
+            "baseline_risk_level": baseline_level,
+            "baseline_risk_score": b_score,
+            "false_alarm_context_count": false_alarm_context_count,
+            "memories_retrieved_count": total_retrieved,
+            "memories_relevant_count": relevant_count,
+            "memories_used_count": memories_used,
+            "used_incident_ids": used_ids,
+        }
+
+    no_rel_reason = (
+        f"Retrieved {total_retrieved} historical record(s), but none matched the files or failure patterns in this PR; the baseline score was preserved."
+        if total_retrieved > 0
+        else "No relevant historical incident evidence was found for this PR; the baseline score was preserved."
+    )
     return {
-        "has_impact": True,
-        "impact_label": "Reduced risk",
-        "assessment_change": f"Risk reduced by -{abs(score_delta)} pts{level_transition}",
+        "has_impact": False,
+        "impact_label": score_impact_label,
+        "assessment_change": score_change_text,
+        "influence_status": "NO RELEVANT MEMORY",
+        "influence_reason": no_rel_reason,
         "score_delta": score_delta,
         "baseline_risk_level": baseline_level,
         "baseline_risk_score": b_score,
         "false_alarm_context_count": false_alarm_context_count,
+        "memories_retrieved_count": total_retrieved,
+        "memories_relevant_count": 0,
+        "memories_used_count": 0,
+        "used_incident_ids": [],
     }
 
 
+def _score_to_risk_level(score: int) -> str:
+    if score >= 85:
+        return "CRITICAL"
+    if score >= 60:
+        return "HIGH"
+    if score >= 26:
+        return "MEDIUM"
+    return "LOW"
+
+
+def _as_str_list(value: Any) -> List[str]:
+    if isinstance(value, list):
+        return [str(v).strip() for v in value if str(v).strip()]
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    return []
+
+
 def _normalize_verdict(parsed: Dict[str, Any]) -> Dict[str, Any]:
-    score = parsed.get("risk_score", 20)
-    try:
-        score = max(0, min(100, int(score)))
-    except (TypeError, ValueError):
+    raw_score = parsed.get("risk_score", 20)
+    if isinstance(raw_score, bool):
         score = 20
-    level = str(parsed.get("risk_level", "LOW")).upper()
-    if level not in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
-        level = "LOW"
+    else:
+        try:
+            f_score = float(raw_score)
+            score = max(0, min(100, int(round(f_score)))) if math.isfinite(f_score) else 20
+        except (TypeError, ValueError):
+            score = 20
+    level = _score_to_risk_level(score)
+    raw_cited = parsed.get("cited_incidents")
+    cited = [c for c in raw_cited if isinstance(c, dict)] if isinstance(raw_cited, list) else []
     return {
         "risk_level": level,
         "risk_score": score,
-        "headline": str(parsed.get("headline", "Pre-flight check completed")),
-        "explanation": str(parsed.get("explanation", "")),
-        "blast_radius": list(parsed.get("blast_radius") or []),
-        "checklist": list(parsed.get("checklist") or []),
-        "cited_incidents": list(parsed.get("cited_incidents") or []),
+        "headline": str(parsed.get("headline") or "Pre-flight check completed"),
+        "explanation": str(parsed.get("explanation") or ""),
+        "blast_radius": _as_str_list(parsed.get("blast_radius")),
+        "checklist": _as_str_list(parsed.get("checklist")),
+        "cited_incidents": cited,
     }
 
 
@@ -1690,11 +1933,11 @@ def run_memory_grounded_assessment(
         "Kedge pre-flight PR analyzer (memory-grounded). Return ONLY JSON:\n"
         '{"risk_level":"CRITICAL"|"HIGH"|"MEDIUM"|"LOW","risk_score":0-100,'
         '"headline":"concise warning","explanation":"2 sentences citing matched evidence (direct vs indirect)",'
-        '"blast_radius":["service"],"checklist":["step 1"],'
+        '"blast_radius":["affected service"],"checklist":["step 1"],'
         '"cited_incidents":[{"id":"inc-01","date":"14d ago","title":"...","match_reason":"..."}]}\n'
         f"{BASE_SCORING_RUBRIC}"
-        "Rules: 1) Start from Baseline Assessment; only adjust score for genuine historical failure evidence. "
-        "2) Never treat False Alarm notes as outages. 3) Cite ONLY IDs present in Relevant Memories. "
+        "Rules: 1) Start from Baseline Assessment; increase risk ONLY for verified historical failure risk, or decrease risk when verified historical context/mitigations justify lower risk. If memory adds no material difference, keep Baseline score unchanged, keep blast_radius=[] when risk_level is LOW. "
+        "2) Never treat False Alarm notes as outages. 3) Cite ONLY IDs present in Relevant Memories (prefer inc-* IDs over raw UUIDs). "
         "4) Explain any score delta from baseline using cited evidence."
     )
     user_prompt = (
@@ -1712,6 +1955,8 @@ def run_memory_grounded_assessment(
         max_tokens=MAX_COMPLETION_TOKENS_ANALYZE,
     )
     verdict = _normalize_verdict(parsed)
+    if verdict["risk_level"] == "LOW":
+        verdict["blast_radius"] = []
     verdict["cited_incidents"] = ground_cited_incidents(
         verdict.get("cited_incidents", []), supporting_memories
     )
@@ -1733,16 +1978,24 @@ def _build_stateless_response(baseline: Dict[str, Any], signals: List[str]) -> D
             "has_impact": False,
             "impact_label": "Stateless baseline",
             "assessment_change": "Memory disabled",
+            "influence_status": "STATELESS",
+            "influence_reason": "Hindsight incident memory disabled for stateless baseline.",
             "score_delta": 0,
             "baseline_risk_level": baseline["risk_level"],
             "baseline_risk_score": baseline["risk_score"],
             "false_alarm_context_count": 0,
+            "memories_retrieved_count": 0,
+            "memories_relevant_count": 0,
+            "memories_used_count": 0,
+            "used_incident_ids": [],
         },
         "inspector": {
             "signals_extracted": signals,
             "recall_latency_ms": 0,
             "reflect_latency_ms": 0,
             "memories_matched": 0,
+            "memories_used": 0,
+            "used_incident_ids": [],
             "raw_memories": [],
             "total_retrieved": 0,
             "relevant_count": 0,
@@ -1901,6 +2154,9 @@ def analyze_diff(payload: AnalyzeRequest):
             seen_inc_ids.add(cid)
             supporting_incident_ids.append(cid)
 
+    false_alarm_downrank_used = False
+    used_incident_ids: List[str] = []
+
     if not supporting_memories:
         # Preserve baseline assessment with zero artificial adjustment when no confirmed incidents match
         final_verdict = json.loads(json.dumps(baseline))
@@ -1928,6 +2184,12 @@ def analyze_diff(payload: AnalyzeRequest):
             final_verdict["risk_level"] = "LOW"
             final_verdict["risk_score"] = 15
             final_verdict["blast_radius"] = []
+            false_alarm_downrank_used = True
+            used_incident_ids = [
+                m["incident_id"] or m["memory_id"]
+                for m in false_alarm_matches
+                if m.get("relevance") == "direct" and (m.get("incident_id") or m.get("memory_id"))
+            ]
     else:
         final_verdict = run_memory_grounded_assessment(
             payload.diff_text,
@@ -1935,13 +2197,47 @@ def analyze_diff(payload: AnalyzeRequest):
             supporting_memories,
             pattern_insight,
         )
+        used_incident_ids = [
+            str(c.get("id")).strip()
+            for c in final_verdict.get("cited_incidents", [])
+            if c.get("id")
+        ]
+        # Prevent ungrounded score drift if the LLM ignored/failed to use retrieved memories
+        if not used_incident_ids:
+            final_verdict["risk_level"] = baseline["risk_level"]
+            final_verdict["risk_score"] = baseline["risk_score"]
+            final_verdict["blast_radius"] = list(baseline.get("blast_radius") or [])
+            no_use_note = (
+                "Historical incident evidence was retrieved, but it was not cited as actionable risk evidence; "
+                "the baseline score was preserved."
+            )
+            expl = final_verdict["explanation"].strip()
+            if no_use_note.lower() not in expl.lower():
+                final_verdict["explanation"] = f"{expl} {no_use_note}".strip()
+        elif (
+            final_verdict["risk_score"] == baseline["risk_score"]
+            and final_verdict["risk_level"] == baseline["risk_level"]
+        ):
+            same_score_note = (
+                "Historical incident evidence was retrieved, but it did not provide sufficient additional risk evidence to change the baseline score."
+            )
+            expl = final_verdict["explanation"].strip()
+            if same_score_note.lower() not in expl.lower():
+                final_verdict["explanation"] = f"{expl} {same_score_note}".strip()
 
+    memories_used = len(used_incident_ids)
     memory_impact = compute_memory_impact(
         baseline.get("risk_score"),
         final_verdict.get("risk_score"),
         baseline_level=baseline.get("risk_level"),
         memory_level=final_verdict.get("risk_level"),
         false_alarm_context_count=len(false_alarm_matches),
+        hindsight_status=hindsight_status,
+        total_retrieved=total_retrieved,
+        relevant_count=relevant_count,
+        memories_used=memories_used,
+        used_incident_ids=used_incident_ids,
+        false_alarm_downrank_used=false_alarm_downrank_used,
     )
 
     return {
@@ -1954,6 +2250,8 @@ def analyze_diff(payload: AnalyzeRequest):
             "recall_latency_ms": recall_latency_ms,
             "reflect_latency_ms": reflect_latency_ms,
             "memories_matched": len(supporting_memories),
+            "memories_used": memories_used,
+            "used_incident_ids": used_incident_ids,
             "raw_memories": raw_memories,
             "total_retrieved": total_retrieved,
             "relevant_count": relevant_count,

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import urllib.request
 
-API_URL = os.getenv("KEDGE_API_URL", "http://localhost:8000")
+API_URL = os.getenv("KEDGE_API_URL", "http://localhost:8000").rstrip("/")
 
 
 def get_git_diff() -> str:
@@ -38,8 +38,18 @@ def main():
 
     level = data.get("risk_level", "LOW")
     inspector = data.get("inspector", {})
+    impact = data.get("memory_impact", {})
     print(f"[Kedge Pre-Flight] {level} ({data.get('risk_score', 0)}/100): {data.get('headline')}")
-    print(f"Hindsight Recall: {inspector.get('memories_matched', 0)} memories matched in {inspector.get('recall_latency_ms', 0)}ms")
+    if impact:
+        print(
+            f"Memory Status: {impact.get('influence_status', 'UNKNOWN')} | "
+            f"Delta: {impact.get('score_delta', 0)} ({impact.get('assessment_change', '')})"
+        )
+    print(
+        f"Hindsight Recall: {inspector.get('total_retrieved', 0)} retrieved, "
+        f"{inspector.get('relevant_count', 0)} relevant, "
+        f"{inspector.get('memories_used', 0)} used in {inspector.get('recall_latency_ms', 0)}ms"
+    )
     for inc in data.get("cited_incidents", []):
         print(f"Cited Incident: {inc.get('title')} ({inc.get('date')}) - {inc.get('match_reason')}")
     for item in data.get("checklist", []):

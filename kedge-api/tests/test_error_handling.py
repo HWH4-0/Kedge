@@ -464,3 +464,46 @@ def test_unhandled_exception_returns_json_500_with_cors(monkeypatch):
     assert res.json()["detail"] == "Internal server error while processing request."
     assert "secret_trace_internal" not in res.text
     assert res.headers.get("access-control-allow-origin") in ("*", "https://kedge-ai.vercel.app")
+
+
+def test_fetch_pr_validation_and_error_handling(monkeypatch):
+    client = TestClient(main.app)
+
+    bad_url = client.post("/api/fetch-pr", json={"pr_url": "https://example.com/not-a-pr"})
+    assert bad_url.status_code == 400
+    assert "valid public github pr url" in bad_url.json()["detail"].lower()
+
+    monkeypatch.setattr(
+        main.httpx,
+        "get",
+        lambda *args, **kwargs: httpx.Response(
+            404, request=httpx.Request("GET", "https://github.com/o/r/pull/1.diff")
+        ),
+    )
+    not_found = client.post("/api/fetch-pr", json={"pr_url": "https://github.com/o/r/pull/1"})
+    assert not_found.status_code == 400
+    assert "http 404" in not_found.json()["detail"].lower()
+
+    def net_err(*args, **kwargs):
+        raise httpx.ConnectError(
+            "DNS failed", request=httpx.Request("GET", "https://github.com/o/r/pull/1.diff")
+        )
+
+    monkeypatch.setattr(main.httpx, "get", net_err)
+    conn_fail = client.post("/api/fetch-pr", json={"pr_url": "https://github.com/o/r/pull/1"})
+    assert conn_fail.status_code == 502
+    assert "github fetch error" in conn_fail.json()["detail"].lower()
+
+
+def test_out_of_range_scores_clamped_and_aligned():
+    low = main._normalize_verdict({"risk_score": -40, "risk_level": "CRITICAL"})
+    assert low["risk_score"] == 0
+    assert low["risk_level"] == "LOW"
+
+    high = main._normalize_verdict({"risk_score": 250, "risk_level": "LOW"})
+    assert high["risk_score"] == 100
+    assert high["risk_level"] == "CRITICAL"
+
+    nan_verdict = main._normalize_verdict({"risk_score": float("nan"), "risk_level": "CRITICAL"})
+    assert nan_verdict["risk_score"] == 20
+    assert nan_verdict["risk_level"] == "LOW"

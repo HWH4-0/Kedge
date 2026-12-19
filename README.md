@@ -78,7 +78,7 @@ flowchart TD
 ## How It Works (Step-by-Step)
 
 1. **Seed or Retain Incidents:**
-   * `POST /api/seed` loads 5 realistic production outages into Hindsight bank `prod-core` (`inc-01` Render `WEBHOOK_SECRET` 502, `inc-02` Zoho SPF TXT collision, `inc-03` Vercel Edge timeout, `inc-04` Groq 429 cascade, `inc-05` CORS preview 403).
+   * `POST /api/seed` loads 10 realistic production outages into Hindsight bank `prod-core` (`inc-01` Render `WEBHOOK_SECRET` 502, `inc-02` Zoho SPF TXT collision, `inc-03` Vercel Edge timeout, `inc-04` Groq 429 cascade, `inc-05` CORS preview 403, plus SQL lock, HTTP timeout, Redis OOM, Auth bypass, and DB pool incidents).
    * `POST /api/incidents` (from `+ Log Incident` or `Caught Real Issue` / `False Alarm` feedback) retains new events live into Hindsight Cloud.
 2. **Ingest a Diff:**
    * Choose a preset (`Webhook Auth PR`, `Zoho DNS PR`, `Vercel Edge PR`), paste any raw `git diff`, fetch any public GitHub PR URL via `POST /api/fetch-pr`, or run `band_preflight.py` on local `git diff HEAD`.
@@ -86,7 +86,7 @@ flowchart TD
    * `extract_signals()` pulls filenames (`auth.py`, `dns.tf`, `vercel.json`), env vars (`WEBHOOK_SECRET`), and infra terms (`render`, `zoho`, `edge`, `CORS`).
    * When `use_memory=true`, FastAPI calls `hindsight.recall()` for matching incidents and `hindsight.reflect(budget="low")` for cross-incident pattern synthesis.
 4. **Structured Risk Verdict:**
-   * `/dashboard` fires `use_memory=false` and `use_memory=true` **in parallel** so you can toggle between the generic stateless LLM output and Kedge's memory-backed verdict in place.
+   * `/dashboard` issues a single `POST /api/analyze` (`use_memory=true`) request returning both the memory-grounded assessment and `stateless_assessment` baseline, along with the 4-state `influence_status` (`MEMORY-INFLUENCED`, `MEMORY-RETRIEVED, NO MATERIAL IMPACT`, `NO RELEVANT MEMORY`, or `MEMORY UNAVAILABLE`).
 
 ---
 

@@ -31,18 +31,24 @@ export function LogIncidentModal({
     "Set ex=3600 TTL on all Redis keys in export_worker.py and stream batches"
   );
   const [saving, setSaving] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   if (!open) return null;
 
   async function handleAutoExtract() {
-    if (!rawLog.trim()) return;
+    if (!rawLog.trim() || extracting) return;
     setExtracting(true);
+    setModalError(null);
     try {
       const parsed = await parseRawIncident(rawLog, useMock);
       setTitle(parsed.title);
       setErrorLog(parsed.error_log);
       setDiffSummary(parsed.diff_summary);
       setFix(parsed.fix);
+    } catch (err) {
+      setModalError(
+        err instanceof Error ? err.message : "Failed to auto-extract incident fields."
+      );
     } finally {
       setExtracting(false);
     }
@@ -50,8 +56,9 @@ export function LogIncidentModal({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!title.trim() || !errorLog.trim()) return;
+    if (!title.trim() || !errorLog.trim() || saving) return;
     setSaving(true);
+    setModalError(null);
     try {
       await onSubmit({
         title: title.trim(),
@@ -60,6 +67,10 @@ export function LogIncidentModal({
         fix: fix.trim(),
       });
       onClose();
+    } catch (err) {
+      setModalError(
+        err instanceof Error ? err.message : "Failed to retain incident."
+      );
     } finally {
       setSaving(false);
     }
@@ -87,6 +98,11 @@ export function LogIncidentModal({
         </div>
 
         <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto">
+          {modalError && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+              {modalError}
+            </div>
+          )}
           {/* Smart Stack-Trace Auto-Parser */}
           <div className="rounded-lg border border-orange-200 bg-orange-50/50 p-3 space-y-2">
             <div className="flex items-center justify-between">
